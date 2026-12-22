@@ -58,7 +58,7 @@ class DatasetSeeder:
     def _seed_medications_and_labels(self, drug_names: list[str]) -> dict[str, int]:
         counts = {"ingredients": 0, "medications": 0, "dosage_rules": 0}
         for name in drug_names:
-            ingredient_id = self._get_or_create_ingredient(name)
+            ingredient_id = self._ensure_ingredient(name)
             counts["ingredients"] += 1
             counts["medications"] += self._store_medications(name, ingredient_id)
             if self._store_label_dosage_rule(name, ingredient_id):
@@ -111,25 +111,33 @@ class DatasetSeeder:
         return inserted
 
     def _store_interaction(self, record: InteractionRecord) -> bool:
-        ingredient_a_id = self._get_or_create_ingredient(record.drug_a)
-        ingredient_b_id = self._get_or_create_ingredient(record.drug_b)
+        ingredient_a_id = self._ensure_ingredient(record.drug_a)
+        ingredient_b_id = self._ensure_ingredient(record.drug_b)
         return self.repository.insert_interaction_rule(
             ingredient_a_id, ingredient_b_id, record
         )
 
-    def _get_or_create_ingredient(self, name: str) -> int:
-        normalized = name.strip()
-        existing_id = self.repository.find_ingredient_id_by_name(normalized)
+    def _ensure_ingredient(self, name: str) -> int:
+        existing_id = self._find_ingredient_id_by_name(name)
         if existing_id is not None:
             return existing_id
 
-        identity = self.rxnorm.resolve_ingredient(normalized)
-        if identity.rxcui:
-            by_rxcui = self.repository.find_ingredient_id_by_rxcui(identity.rxcui)
-            if by_rxcui is not None:
-                return by_rxcui
+        identity = self.rxnorm.resolve_ingredient(name.strip())
+        existing_id = self._find_ingredient_id_by_rxcui(identity.rxcui)
+        if existing_id is not None:
+            return existing_id
+        return self._create_ingredient(identity.name, identity.rxcui)
 
-        return self.repository.insert_ingredient(identity.name, identity.rxcui)
+    def _find_ingredient_id_by_name(self, name: str) -> int | None:
+        return self.repository.find_ingredient_id_by_name(name.strip())
+
+    def _find_ingredient_id_by_rxcui(self, rxcui: str | None) -> int | None:
+        if not rxcui:
+            return None
+        return self.repository.find_ingredient_id_by_rxcui(rxcui)
+
+    def _create_ingredient(self, name: str, rxcui: str | None) -> int:
+        return self.repository.insert_ingredient(name, rxcui)
 
 
 def seed_datasets(
