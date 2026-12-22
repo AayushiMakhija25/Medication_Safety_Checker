@@ -31,17 +31,21 @@ def initialize_database(database_path: Path | str = DATABASE_PATH) -> list[str]:
     try:
         schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
         connection.executescript(schema_sql)
-        _ensure_patients_user_id(connection)
+        _ensure_patient_columns(connection)
         connection.commit()
         return list_tables(connection)
     finally:
         connection.close()
 
 
-def _ensure_patients_user_id(connection: sqlite3.Connection) -> None:
+def _ensure_patient_columns(connection: sqlite3.Connection) -> None:
     columns = {
         row["name"]
         for row in connection.execute("PRAGMA table_info(patients)").fetchall()
     }
     if "user_id" not in columns:
         connection.execute("ALTER TABLE patients ADD COLUMN user_id INTEGER")
+    if "age" not in columns:
+        connection.execute("ALTER TABLE patients ADD COLUMN age INTEGER")
+    if "sex" not in columns:
+        connection.execute("ALTER TABLE patients ADD COLUMN sex TEXT")

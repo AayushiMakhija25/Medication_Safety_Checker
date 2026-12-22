@@ -58,6 +58,7 @@ def test_patient_cannot_open_doctor_dashboard(connection):
         full_name="Pat",
         username="pat1",
         password="secret1",
+        date_of_birth="1991-02-02",
     )
     auth.authenticate("pat1", "secret1")
 

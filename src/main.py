@@ -1,6 +1,6 @@
 import argparse
 
-from src.cli.auth_menu import run_auth_menu
+from src.cli.app_menu import run_app_menu
 from src.data.loader import seed_datasets
 from src.database.db_connection import get_connection, initialize_database, list_tables
 from src.services.auth_service import AuthService
@@ -50,7 +50,7 @@ def main() -> None:
         print_seed_summary(seed_datasets(connection=connection))
 
     try:
-        run_auth_menu(auth, patients)
+        run_app_menu(auth, patients)
     finally:
         auth.close()
 

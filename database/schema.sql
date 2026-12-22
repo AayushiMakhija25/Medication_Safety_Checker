@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS patients (
     user_id INTEGER UNIQUE,
     full_name TEXT NOT NULL,
     date_of_birth TEXT,
+    age INTEGER,
+    sex TEXT,
     optional_profile_fields TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
 

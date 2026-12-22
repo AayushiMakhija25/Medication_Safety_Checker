@@ -15,3 +15,11 @@ class ValidationError(MedicationSafetyError, ValueError):
 
 class ExternalSourceError(MedicationSafetyError):
     """Raised when a third-party dataset API call fails."""
+
+
+class PatientNotFoundError(MedicationSafetyError):
+    """Raised when a requested patient profile does not exist."""
+
+
+class DuplicatePatientError(ValidationError):
+    """Raised when a patient ID is already assigned to a profile."""

@@ -20,7 +20,7 @@ pip install -r requirements.txt
 python -m src.main
 ```
 
-`python -m src.main` initializes the DB and opens **Module 1** (Authentication & User Management).
+`python -m src.main` initializes the DB and opens the console menu for authentication and patient management.
 
 Default doctor login: `doctor` / `doctor123`
 
@@ -39,6 +39,16 @@ python -m src.main --seed-datasets
 | UC03 | Reject invalid login → session stays unauthenticated |
 | UC04 | Role-based access for patient vs doctor |
 | UC05 | End doctor session / logout |
+
+### Module 2 use cases
+
+| ID | Feature |
+| --- | --- |
+| UC06 | Reject duplicate Patient ID |
+| UC07 | Validate name, date of birth/age, and optional sex |
+| UC08 | Find a patient by Patient ID |
+| UC09 | Update profile details without changing Patient ID |
+| UC10 | Select a patient profile for screening |
 
 ## Disclaimer
 

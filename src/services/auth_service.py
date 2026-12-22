@@ -74,18 +74,44 @@ class AuthService:
         return stored.user
 
     def authenticate_doctor(self, username: str, password: str) -> User:
+        return self._authenticate_for_role(
+            username,
+            password,
+            expected_role_check=lambda user: user.is_doctor,
+            failure_action="doctor_login_rejected_wrong_role",
+            failure_message="Doctor credentials are required.",
+        )
+
+    def authenticate_patient(self, username: str, password: str) -> User:
+        return self._authenticate_for_role(
+            username,
+            password,
+            expected_role_check=lambda user: user.is_patient,
+            failure_action="patient_login_rejected_wrong_role",
+            failure_message="Patient credentials are required.",
+        )
+
+    def _authenticate_for_role(
+        self,
+        username: str,
+        password: str,
+        *,
+        expected_role_check,
+        failure_action: str,
+        failure_message: str,
+    ) -> User:
         user = self.authenticate(username, password)
-        if user.is_doctor:
+        if expected_role_check(user):
             return user
 
         self.session.clear()
         self._record_action(
-            "doctor_login_rejected_wrong_role",
+            failure_action,
             user_id=user.user_id,
             entity_type="user",
             entity_id=user.user_id,
         )
-        raise AuthenticationError("Doctor credentials are required.")
+        raise AuthenticationError(failure_message)
 
     def logout(self) -> None:
         user = self.session.current_user

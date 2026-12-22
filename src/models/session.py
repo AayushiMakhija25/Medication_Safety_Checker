@@ -1,4 +1,4 @@
-"""Authenticated session and role permissions."""
+"""Authenticated session, selected patient, and role permissions."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     ROLE_PATIENT: frozenset(
         {
             "view_own_profile",
+            "update_own_profile",
+            "select_own_profile",
             "view_own_medications",
             "request_safety_check",
         }
@@ -19,6 +21,9 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         {
             "view_dashboard",
             "view_patients",
+            "search_patient",
+            "update_patient",
+            "select_patient",
             "manage_medications",
             "run_safety_check",
             "view_alerts",
@@ -31,6 +36,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
 @dataclass
 class Session:
     current_user: Optional[User] = None
+    selected_patient_id: Optional[int] = None
 
     @property
     def is_authenticated(self) -> bool:
@@ -38,9 +44,15 @@ class Session:
 
     def start(self, user: User) -> None:
         self.current_user = user
+        self.selected_patient_id = user.patient_id if user.is_patient else None
 
     def clear(self) -> None:
         self.current_user = None
+        self.selected_patient_id = None
+
+    def select_patient(self, patient_id: int) -> None:
+        self.require_authenticated()
+        self.selected_patient_id = patient_id
 
     def require_authenticated(self) -> User:
         if self.current_user is None:
