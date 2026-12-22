@@ -1,25 +1,29 @@
-"""DDI Corpus client (OpenMed/DDI-Corpus-Processed on Hugging Face)."""
+"""DDI Corpus client for OpenMed/DDI-Corpus-Processed on Hugging Face."""
 
 from __future__ import annotations
 
 import requests
 
+from src.data.http import get_json
+from src.data.models import CorpusInteraction
 from src.data.sources import DDI_CORPUS_DATASET, DDI_CORPUS_ROWS_URL
+
+CORPUS_TIMEOUT_SECONDS = 30
+NO_INTERACTION = "NONE"
 
 
 class DDICorpusClient:
-    """Loads a small sample for demonstration — not a clinical rule database."""
-
     def __init__(
         self,
         dataset: str = DDI_CORPUS_DATASET,
         rows_url: str = DDI_CORPUS_ROWS_URL,
-        timeout: int = 30,
+        timeout: int = CORPUS_TIMEOUT_SECONDS,
+        session: requests.Session | None = None,
     ):
         self.dataset = dataset
         self.rows_url = rows_url
         self.timeout = timeout
-        self.session = requests.Session()
+        self.session = session or requests.Session()
 
     def fetch_rows(
         self,
@@ -28,8 +32,9 @@ class DDICorpusClient:
         offset: int = 0,
         length: int = 40,
         exclude_none: bool = True,
-    ) -> list[dict]:
-        response = self.session.get(
+    ) -> list[CorpusInteraction]:
+        payload = get_json(
+            self.session,
             self.rows_url,
             params={
                 "dataset": self.dataset,
@@ -39,23 +44,24 @@ class DDICorpusClient:
                 "length": length,
             },
             timeout=self.timeout,
-        )
-        response.raise_for_status()
-        rows = []
-        for item in response.json().get("rows") or []:
-            row = item.get("row") or {}
-            relation = (row.get("relation") or "").upper()
-            if exclude_none and relation == "NONE":
+        ) or {}
+
+        interactions: list[CorpusInteraction] = []
+        for item in payload.get("rows") or []:
+            interaction = _to_corpus_interaction(item.get("row") or {})
+            if exclude_none and interaction.relation == NO_INTERACTION:
                 continue
-            rows.append(
-                {
-                    "sentence": row.get("sentence"),
-                    "drug1": row.get("drug1"),
-                    "drug2": row.get("drug2"),
-                    "relation": relation,
-                    "source_file": row.get("source_file"),
-                    "sentence_id": row.get("sentence_id"),
-                    "pair_id": row.get("pair_id"),
-                }
-            )
-        return rows
+            interactions.append(interaction)
+        return interactions
+
+
+def _to_corpus_interaction(row: dict) -> CorpusInteraction:
+    return CorpusInteraction(
+        sentence=row.get("sentence"),
+        drug1=row.get("drug1"),
+        drug2=row.get("drug2"),
+        relation=(row.get("relation") or "").upper(),
+        source_file=row.get("source_file"),
+        sentence_id=row.get("sentence_id"),
+        pair_id=row.get("pair_id"),
+    )

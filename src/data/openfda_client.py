@@ -4,49 +4,73 @@ from __future__ import annotations
 
 import requests
 
+from src.data.http import JSON_ACCEPT_HEADER, get_json
+from src.data.models import LabelSummary
 from src.data.sources import OPENFDA_LABEL_URL
+
+LABEL_TIMEOUT_SECONDS = 25
+TEXT_LIMIT = 1000
 
 
 class OpenFDAClient:
-    def __init__(self, base_url: str = OPENFDA_LABEL_URL, timeout: int = 25):
+    def __init__(
+        self,
+        base_url: str = OPENFDA_LABEL_URL,
+        timeout: int = LABEL_TIMEOUT_SECONDS,
+        session: requests.Session | None = None,
+    ):
         self.base_url = base_url
         self.timeout = timeout
-        self.session = requests.Session()
-        self.session.headers.update({"Accept": "application/json"})
+        self.session = session or requests.Session()
+        self.session.headers.update(JSON_ACCEPT_HEADER)
 
     def lookup_label(self, drug_name: str) -> dict | None:
         query = f'openfda.generic_name:"{drug_name}" OR openfda.brand_name:"{drug_name}"'
-        response = self.session.get(
+        payload = get_json(
+            self.session,
             self.base_url,
             params={"search": query, "limit": 1},
             timeout=self.timeout,
+            allow_not_found=True,
         )
-        if response.status_code == 404:
+        if payload is None:
             return None
-        response.raise_for_status()
-        results = response.json().get("results") or []
+        results = payload.get("results") or []
         return results[0] if results else None
 
-    def extract_dosage_summary(self, label: dict) -> dict:
-        openfda = label.get("openfda") or {}
-        dosage_sections = label.get("dosage_and_administration") or []
-        dosage_text = " ".join(dosage_sections)[:1000] if dosage_sections else None
-        return {
-            "generic_name": (openfda.get("generic_name") or [None])[0],
-            "brand_name": (openfda.get("brand_name") or [None])[0],
-            "route": (openfda.get("route") or [None])[0],
-            "dosage_form": (openfda.get("dosage_form") or [None])[0],
-            "product_ndc": (openfda.get("product_ndc") or [None])[0],
-            "warnings": " ".join(label.get("warnings") or [])[:1000] or None,
-            "contraindications": " ".join(label.get("contraindications") or [])[:1000]
-            or None,
-            "drug_interactions": " ".join(label.get("drug_interactions") or [])[:1000]
-            or None,
-            "dosage_text": dosage_text,
-            "set_id": label.get("set_id"),
-            "source_url": (
-                f"https://api.fda.gov/drug/label.json?search=set_id:{label.get('set_id')}"
-                if label.get("set_id")
-                else OPENFDA_LABEL_URL
-            ),
-        }
+    def extract_dosage_summary(self, label: dict) -> LabelSummary:
+        openfda_fields = label.get("openfda") or {}
+        return LabelSummary(
+            generic_name=_first(openfda_fields.get("generic_name")),
+            brand_name=_first(openfda_fields.get("brand_name")),
+            route=_first(openfda_fields.get("route")),
+            dosage_form=_first(openfda_fields.get("dosage_form")),
+            product_ndc=_first(openfda_fields.get("product_ndc")),
+            warnings=_joined(label.get("warnings")),
+            contraindications=_joined(label.get("contraindications")),
+            drug_interactions=_joined(label.get("drug_interactions")),
+            dosage_text=_joined(label.get("dosage_and_administration")),
+            set_id=label.get("set_id"),
+            source_url=_label_source_url(label.get("set_id")),
+        )
+
+
+def _first(values) -> str | None:
+    if not values:
+        return None
+    return values[0]
+
+
+def _joined(values) -> str | None:
+    if not values:
+        return None
+    text = " ".join(values).strip()
+    if not text:
+        return None
+    return text[:TEXT_LIMIT]
+
+
+def _label_source_url(set_id: str | None) -> str:
+    if not set_id:
+        return OPENFDA_LABEL_URL
+    return f"{OPENFDA_LABEL_URL}?search=set_id:{set_id}"

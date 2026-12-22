@@ -1,113 +1,58 @@
-"""Module 1 — authentication, doctor session, and role checks."""
+"""Authentication, session handling, and role checks."""
 
 from __future__ import annotations
 
 import sqlite3
 from typing import Optional
 
+from src.database.audit_repository import AuditRepository
 from src.database.db_connection import get_connection
+from src.database.user_repository import StoredUser, UserRepository
+from src.exceptions import AuthenticationError, ValidationError
 from src.models.session import Session
-from src.models.user import ROLE_DOCTOR, ROLE_PATIENT, User
+from src.models.user import ROLE_DOCTOR, VALID_ROLES, User
 from src.utils.security import hash_password, verify_password
 from src.utils.validators import validate_password, validate_username
 
+DEFAULT_DOCTOR_USERNAME = "doctor"
+DEFAULT_DOCTOR_PASSWORD = "doctor123"
 
-class AuthenticationError(Exception):
-    """Raised when login credentials are missing or invalid."""
+__all__ = [
+    "AuthService",
+    "AuthenticationError",
+    "DEFAULT_DOCTOR_PASSWORD",
+    "DEFAULT_DOCTOR_USERNAME",
+]
 
 
 class AuthService:
     def __init__(self, connection: Optional[sqlite3.Connection] = None):
         self._owns_connection = connection is None
         self.connection = connection or get_connection()
+        self.users = UserRepository(self.connection)
+        self.audit_logs = AuditRepository(self.connection)
         self.session = Session()
 
     def close(self) -> None:
         if self._owns_connection:
             self.connection.close()
 
-    def _log_audit(
-        self,
-        action: str,
-        *,
-        user_id: Optional[int] = None,
-        entity_type: Optional[str] = None,
-        entity_id: Optional[int] = None,
-    ) -> None:
-        self.connection.execute(
-            """
-            INSERT INTO audit_logs (user_id, action, entity_type, entity_id)
-            VALUES (?, ?, ?, ?)
-            """,
-            (user_id, action, entity_type, entity_id),
-        )
+    def create_user(self, username: str, password: str, role: str) -> User:
+        user = self._insert_user(username, password, role)
         self.connection.commit()
-
-    def _fetch_user(self, username: str) -> Optional[tuple]:
-        return self.connection.execute(
-            """
-            SELECT u.user_id, u.username, u.password_hash, u.role, u.is_active, p.patient_id
-            FROM users u
-            LEFT JOIN patients p ON p.user_id = u.user_id
-            WHERE lower(u.username) = lower(?)
-            """,
-            (username,),
-        ).fetchone()
-
-    def _row_to_user(self, row: tuple) -> User:
-        return User(
-            user_id=row[0],
-            username=row[1],
-            role=row[3],
-            is_active=bool(row[4]),
-            patient_id=row[5],
-        )
-
-    def create_user(
-        self,
-        username: str,
-        password: str,
-        role: str,
-        *,
-        commit: bool = True,
-    ) -> User:
-        username = validate_username(username)
-        password = validate_password(password)
-        if role not in {ROLE_DOCTOR, ROLE_PATIENT}:
-            raise ValueError(f"Unsupported role: {role}")
-
-        existing = self._fetch_user(username)
-        if existing:
-            raise ValueError(f"Username '{username}' is already taken.")
-
-        password_hash = hash_password(password)
-        cursor = self.connection.execute(
-            """
-            INSERT INTO users (username, password_hash, role, is_active)
-            VALUES (?, ?, ?, 1)
-            """,
-            (username, password_hash, role),
-        )
-        if commit:
-            self.connection.commit()
-
-        return User(
-            user_id=cursor.lastrowid,
-            username=username,
-            role=role,
-            is_active=True,
-        )
+        return user
 
     def ensure_default_doctor(
         self,
-        username: str = "doctor",
-        password: str = "doctor123",
+        username: str = DEFAULT_DOCTOR_USERNAME,
+        password: str = DEFAULT_DOCTOR_PASSWORD,
     ) -> User:
-        row = self._fetch_user(username)
-        if row:
-            return self._row_to_user(row)
+        stored = self.users.find_by_username(username)
+        if stored is not None:
+            return stored.user
+
         user = self.create_user(username, password, ROLE_DOCTOR)
-        self._log_audit(
+        self._record_action(
             "create_default_doctor",
             user_id=user.user_id,
             entity_type="user",
@@ -116,56 +61,37 @@ class AuthService:
         return user
 
     def authenticate(self, username: str, password: str) -> User:
-        """UC02 / UC03 — validate credentials; reject missing/incorrect login."""
-        if not (username or "").strip() or password is None or password == "":
-            self.session.clear()
-            raise AuthenticationError("Username and password are required.")
-
-        try:
-            username = validate_username(username)
-        except ValueError as exc:
-            self.session.clear()
-            raise AuthenticationError(str(exc)) from exc
-
-        row = self._fetch_user(username)
-        if row is None or not bool(row[4]) or not verify_password(password, row[2]):
-            self.session.clear()
-            self._log_audit(
-                "login_failed",
-                entity_type="user",
-            )
-            raise AuthenticationError("Invalid username or password.")
-
-        user = self._row_to_user(row)
-        self.session.start(user)
-        self._log_audit(
+        self._require_credentials(username, password)
+        validated_username = self._validated_username(username)
+        stored = self._matching_user(validated_username, password)
+        self.session.start(stored.user)
+        self._record_action(
             "login_success",
+            user_id=stored.user.user_id,
+            entity_type="user",
+            entity_id=stored.user.user_id,
+        )
+        return stored.user
+
+    def authenticate_doctor(self, username: str, password: str) -> User:
+        user = self.authenticate(username, password)
+        if user.is_doctor:
+            return user
+
+        self.session.clear()
+        self._record_action(
+            "doctor_login_rejected_wrong_role",
             user_id=user.user_id,
             entity_type="user",
             entity_id=user.user_id,
         )
-        return user
-
-    def authenticate_doctor(self, username: str, password: str) -> User:
-        """UC02 — doctor-only authentication for the doctor dashboard."""
-        user = self.authenticate(username, password)
-        if user.role != ROLE_DOCTOR:
-            self.session.clear()
-            self._log_audit(
-                "doctor_login_rejected_wrong_role",
-                user_id=user.user_id,
-                entity_type="user",
-                entity_id=user.user_id,
-            )
-            raise AuthenticationError("Doctor credentials are required.")
-        return user
+        raise AuthenticationError("Doctor credentials are required.")
 
     def logout(self) -> None:
-        """UC05 — end doctor (or any) session and clear auth state."""
         user = self.session.current_user
         user_id = user.user_id if user else None
         self.session.clear()
-        self._log_audit(
+        self._record_action(
             "logout",
             user_id=user_id,
             entity_type="user",
@@ -173,8 +99,74 @@ class AuthService:
         )
 
     def enforce_role_access(self, action: str) -> User:
-        """UC04 — allow only actions permitted for the current role."""
         return self.session.require_permission(action)
 
     def permitted_actions(self) -> list[str]:
         return self.session.permitted_actions()
+
+    def insert_user_without_commit(
+        self, username: str, password: str, role: str
+    ) -> User:
+        return self._insert_user(username, password, role)
+
+    def _insert_user(self, username: str, password: str, role: str) -> User:
+        username = validate_username(username)
+        password = validate_password(password)
+        self._require_supported_role(role)
+        self._require_available_username(username)
+        return self.users.insert(username, hash_password(password), role)
+
+    def _require_credentials(self, username: str, password: str) -> None:
+        if (username or "").strip() and password:
+            return
+        self.session.clear()
+        raise AuthenticationError("Username and password are required.")
+
+    def _validated_username(self, username: str) -> str:
+        try:
+            return validate_username(username)
+        except ValidationError as error:
+            self.session.clear()
+            raise AuthenticationError(str(error)) from error
+
+    def _matching_user(self, username: str, password: str) -> StoredUser:
+        stored = self.users.find_by_username(username)
+        if self._credentials_match(stored, password):
+            return stored
+
+        self.session.clear()
+        self._record_action("login_failed", entity_type="user")
+        raise AuthenticationError("Invalid username or password.")
+
+    def _credentials_match(
+        self, stored: Optional[StoredUser], password: str
+    ) -> bool:
+        if stored is None or not stored.user.is_active:
+            return False
+        return verify_password(password, stored.password_hash)
+
+    def _require_supported_role(self, role: str) -> None:
+        if role in VALID_ROLES:
+            return
+        raise ValidationError(f"Unsupported role: {role}")
+
+    def _require_available_username(self, username: str) -> None:
+        if self.users.find_by_username(username) is None:
+            return
+        raise ValidationError(f"Username '{username}' is already taken.")
+
+    def _record_action(
+        self,
+        action: str,
+        *,
+        user_id: Optional[int] = None,
+        entity_type: Optional[str] = None,
+        entity_id: Optional[int] = None,
+    ) -> None:
+        self.audit_logs.record(
+            action,
+            user_id=user_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
+        )
+        self.connection.commit()

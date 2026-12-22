@@ -6,7 +6,7 @@ from typing import Optional
 
 ROLE_PATIENT = "patient"
 ROLE_DOCTOR = "doctor"
-VALID_ROLES = {ROLE_PATIENT, ROLE_DOCTOR}
+VALID_ROLES = frozenset({ROLE_PATIENT, ROLE_DOCTOR})
 
 
 @dataclass
