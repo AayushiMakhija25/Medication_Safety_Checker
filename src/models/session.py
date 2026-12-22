@@ -1,0 +1,68 @@
+"""Authenticated session and role permissions."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+from src.models.user import ROLE_DOCTOR, ROLE_PATIENT, User
+
+ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
+    ROLE_PATIENT: frozenset(
+        {
+            "view_own_profile",
+            "view_own_medications",
+            "request_safety_check",
+        }
+    ),
+    ROLE_DOCTOR: frozenset(
+        {
+            "view_dashboard",
+            "view_patients",
+            "manage_medications",
+            "run_safety_check",
+            "view_alerts",
+            "end_session",
+        }
+    ),
+}
+
+
+@dataclass
+class Session:
+    current_user: Optional[User] = None
+
+    @property
+    def is_authenticated(self) -> bool:
+        return self.current_user is not None
+
+    def start(self, user: User) -> None:
+        self.current_user = user
+
+    def clear(self) -> None:
+        self.current_user = None
+
+    def require_authenticated(self) -> User:
+        if self.current_user is None:
+            raise PermissionError("No authenticated session.")
+        return self.current_user
+
+    def has_permission(self, action: str) -> bool:
+        user = self.current_user
+        if user is None:
+            return False
+        return action in ROLE_PERMISSIONS.get(user.role, frozenset())
+
+    def require_permission(self, action: str) -> User:
+        user = self.require_authenticated()
+        if self.has_permission(action):
+            return user
+        raise PermissionError(
+            f"Action '{action}' is not permitted for role '{user.role}'."
+        )
+
+    def permitted_actions(self) -> list[str]:
+        user = self.current_user
+        if user is None:
+            return []
+        return sorted(ROLE_PERMISSIONS.get(user.role, frozenset()))
