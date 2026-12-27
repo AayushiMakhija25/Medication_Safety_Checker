@@ -20,48 +20,63 @@ class PatientRepository:
         age: Optional[int],
         sex: Optional[str],
         optional_profile_fields: Optional[str],
-        patient_id: Optional[int] = None,
     ) -> Patient:
-        if patient_id is None:
-            cursor = self.connection.execute(
-                """
-                INSERT INTO patients (
-                    user_id, full_name, date_of_birth, age, sex,
-                    optional_profile_fields
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    user_id,
-                    full_name,
-                    date_of_birth,
-                    age,
-                    sex,
-                    optional_profile_fields,
-                ),
-            )
-            assigned_id = cursor.lastrowid
-        else:
-            self.connection.execute(
-                """
-                INSERT INTO patients (
-                    patient_id, user_id, full_name, date_of_birth, age, sex,
-                    optional_profile_fields
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    patient_id,
-                    user_id,
-                    full_name,
-                    date_of_birth,
-                    age,
-                    sex,
-                    optional_profile_fields,
-                ),
-            )
-            assigned_id = patient_id
-
+        cursor = self.connection.execute(
+            """
+            INSERT INTO patients (
+                user_id, full_name, date_of_birth, age, sex,
+                optional_profile_fields
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                full_name,
+                date_of_birth,
+                age,
+                sex,
+                optional_profile_fields,
+            ),
+        )
         return Patient(
-            patient_id=assigned_id,
+            patient_id=cursor.lastrowid,
+            user_id=user_id,
+            full_name=full_name,
+            date_of_birth=date_of_birth,
+            age=age,
+            sex=sex,
+            optional_profile_fields=optional_profile_fields,
+        )
+
+    def insert_with_id(
+        self,
+        *,
+        patient_id: int,
+        user_id: int,
+        full_name: str,
+        date_of_birth: Optional[str],
+        age: Optional[int],
+        sex: Optional[str],
+        optional_profile_fields: Optional[str],
+    ) -> Patient:
+        self.connection.execute(
+            """
+            INSERT INTO patients (
+                patient_id, user_id, full_name, date_of_birth, age, sex,
+                optional_profile_fields
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                patient_id,
+                user_id,
+                full_name,
+                date_of_birth,
+                age,
+                sex,
+                optional_profile_fields,
+            ),
+        )
+        return Patient(
+            patient_id=patient_id,
             user_id=user_id,
             full_name=full_name,
             date_of_birth=date_of_birth,

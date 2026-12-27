@@ -25,13 +25,12 @@ class DDICorpusClient:
         self.timeout = timeout
         self.session = session or requests.Session()
 
-    def fetch_rows(
+    def fetch_all_rows(
         self,
         *,
         split: str = "train",
         offset: int = 0,
         length: int = 40,
-        exclude_none: bool = True,
     ) -> list[CorpusInteraction]:
         payload = get_json(
             self.session,
@@ -44,15 +43,26 @@ class DDICorpusClient:
                 "length": length,
             },
             timeout=self.timeout,
-        ) or {}
+        )
+        return [
+            _to_corpus_interaction(item.get("row") or {})
+            for item in payload.get("rows") or []
+        ]
 
-        interactions: list[CorpusInteraction] = []
-        for item in payload.get("rows") or []:
-            interaction = _to_corpus_interaction(item.get("row") or {})
-            if exclude_none and interaction.relation == NO_INTERACTION:
-                continue
-            interactions.append(interaction)
-        return interactions
+    def fetch_interaction_rows(
+        self,
+        *,
+        split: str = "train",
+        offset: int = 0,
+        length: int = 40,
+    ) -> list[CorpusInteraction]:
+        return [
+            interaction
+            for interaction in self.fetch_all_rows(
+                split=split, offset=offset, length=length
+            )
+            if interaction.relation != NO_INTERACTION
+        ]
 
 
 def _to_corpus_interaction(row: dict) -> CorpusInteraction:

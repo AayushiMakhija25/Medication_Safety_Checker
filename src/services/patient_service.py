@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from src.database.audit_repository import AuditRepository
@@ -21,6 +22,14 @@ from src.utils.validators import (
     validate_patient_id,
     validate_sex,
 )
+
+
+@dataclass(frozen=True)
+class ValidatedProfile:
+    full_name: str
+    date_of_birth: Optional[str]
+    age: Optional[int]
+    sex: Optional[str]
 
 
 class PatientService:
@@ -63,15 +72,26 @@ class PatientService:
         user = self.auth_service.insert_user_without_commit(
             username, password, ROLE_PATIENT
         )
-        patient = self.patients.insert(
-            user_id=user.user_id,
-            full_name=profile["full_name"],
-            date_of_birth=profile["date_of_birth"],
-            age=profile["age"],
-            sex=profile["sex"],
-            optional_profile_fields=self._serialize_profile(optional_profile_fields),
-            patient_id=requested_id,
-        )
+        serialized_fields = self._serialize_profile(optional_profile_fields)
+        if requested_id is None:
+            patient = self.patients.insert(
+                user_id=user.user_id,
+                full_name=profile.full_name,
+                date_of_birth=profile.date_of_birth,
+                age=profile.age,
+                sex=profile.sex,
+                optional_profile_fields=serialized_fields,
+            )
+        else:
+            patient = self.patients.insert_with_id(
+                patient_id=requested_id,
+                user_id=user.user_id,
+                full_name=profile.full_name,
+                date_of_birth=profile.date_of_birth,
+                age=profile.age,
+                sex=profile.sex,
+                optional_profile_fields=serialized_fields,
+            )
         self._record_change("register_patient", user.user_id, patient.patient_id)
         self.connection.commit()
 
@@ -119,10 +139,10 @@ class PatientService:
             age=age if age is not None else patient.age,
             sex=sex if sex is not None else patient.sex,
         )
-        patient.full_name = updated_profile["full_name"]
-        patient.date_of_birth = updated_profile["date_of_birth"]
-        patient.age = updated_profile["age"]
-        patient.sex = updated_profile["sex"]
+        patient.full_name = updated_profile.full_name
+        patient.date_of_birth = updated_profile.date_of_birth
+        patient.age = updated_profile.age
+        patient.sex = updated_profile.sex
         if optional_profile_fields is not None:
             patient.optional_profile_fields = self._serialize_profile(
                 optional_profile_fields
@@ -164,7 +184,7 @@ class PatientService:
         date_of_birth: Optional[str],
         age: Optional[int | str],
         sex: Optional[str],
-    ) -> dict[str, Any]:
+    ) -> ValidatedProfile:
         validated_name = validate_full_name(full_name)
         validated_dob = validate_date_of_birth(date_of_birth)
         validated_age = validate_age(age)
@@ -172,12 +192,12 @@ class PatientService:
         require_birth_details(validated_dob, validated_age)
         if validated_dob and validated_age is None:
             validated_age = age_from_date_of_birth(validated_dob)
-        return {
-            "full_name": validated_name,
-            "date_of_birth": validated_dob,
-            "age": validated_age,
-            "sex": validated_sex,
-        }
+        return ValidatedProfile(
+            full_name=validated_name,
+            date_of_birth=validated_dob,
+            age=validated_age,
+            sex=validated_sex,
+        )
 
     def _optional_patient_id(self, patient_id: Optional[int | str]) -> Optional[int]:
         if patient_id is None or str(patient_id).strip() == "":

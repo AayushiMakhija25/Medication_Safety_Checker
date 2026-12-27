@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import requests
 
-from src.data.http import JSON_ACCEPT_HEADER, get_json
+from src.data.http import JSON_ACCEPT_HEADER, get_optional_json
 from src.data.models import LabelSummary
 from src.data.sources import OPENFDA_LABEL_URL
 
@@ -26,12 +26,11 @@ class OpenFDAClient:
 
     def lookup_label(self, drug_name: str) -> dict | None:
         query = f'openfda.generic_name:"{drug_name}" OR openfda.brand_name:"{drug_name}"'
-        payload = get_json(
+        payload = get_optional_json(
             self.session,
             self.base_url,
             params={"search": query, "limit": 1},
             timeout=self.timeout,
-            allow_not_found=True,
         )
         if payload is None:
             return None

@@ -4,7 +4,9 @@ CREATE TABLE IF NOT EXISTS dataset_sources (
     description TEXT,
     source_url TEXT,
     license_note TEXT,
-    project_use TEXT
+    project_use TEXT,
+    dataset_version TEXT,
+    retrieved_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -74,7 +76,41 @@ CREATE TABLE IF NOT EXISTS interaction_rules (
     source_url TEXT,
     source_record_id TEXT,
     version TEXT,
-    review_status TEXT
+    review_status TEXT,
+    active INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS medication_import_staging (
+    staging_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_name TEXT,
+    generic_name TEXT,
+    ingredient_name TEXT,
+    rxcui TEXT,
+    source_name TEXT,
+    source_record_id TEXT,
+    dataset_version TEXT,
+    mapping_status TEXT NOT NULL,
+    validation_message TEXT,
+    candidate_ingredients TEXT
+);
+
+CREATE TABLE IF NOT EXISTS interaction_import_staging (
+    staging_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ingredient_a_name TEXT,
+    ingredient_b_name TEXT,
+    ingredient_a_id INTEGER,
+    ingredient_b_id INTEGER,
+    relation TEXT,
+    description TEXT,
+    severity_if_sourced TEXT,
+    source_name TEXT,
+    source_url TEXT,
+    source_record_id TEXT,
+    version TEXT,
+    validation_status TEXT NOT NULL,
+    validation_message TEXT,
+    review_status TEXT NOT NULL,
+    activated_rule_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS dosage_rules (
@@ -88,6 +124,7 @@ CREATE TABLE IF NOT EXISTS dosage_rules (
     unit TEXT,
     source_url TEXT,
     reviewed_by TEXT,
+    review_date TEXT,
     active INTEGER NOT NULL DEFAULT 1
 );
 
@@ -126,3 +163,18 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 
     FOREIGN KEY (user_id) REFERENCES users(user_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_patients_user_id ON patients(user_id);
+CREATE INDEX IF NOT EXISTS idx_medications_product_name ON medications(product_name);
+CREATE INDEX IF NOT EXISTS idx_medications_ingredient_id ON medications(ingredient_id);
+CREATE INDEX IF NOT EXISTS idx_patient_medications_patient_status
+    ON patient_medications(patient_id, status);
+CREATE INDEX IF NOT EXISTS idx_interaction_rules_pair_active
+    ON interaction_rules(ingredient_a_id, ingredient_b_id, active);
+CREATE INDEX IF NOT EXISTS idx_dosage_rules_ingredient_active
+    ON dosage_rules(ingredient_id, active);
+CREATE INDEX IF NOT EXISTS idx_analysis_history_patient_time
+    ON analysis_history(patient_id, analyzed_at);
+CREATE INDEX IF NOT EXISTS idx_safety_alerts_analysis_category
+    ON safety_alerts(analysis_id, category);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);

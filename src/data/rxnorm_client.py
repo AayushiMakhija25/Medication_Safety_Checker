@@ -30,7 +30,7 @@ class RxNormClient:
             f"{self.base_url}/rxcui.json",
             params={"name": name, "search": 2},
             timeout=self.timeout,
-        ) or {}
+        )
         ids = payload.get("idGroup", {}).get("rxnormId") or []
         return str(ids[0]) if ids else None
 
@@ -39,7 +39,7 @@ class RxNormClient:
             self.session,
             f"{self.base_url}/rxcui/{rxcui}/properties.json",
             timeout=self.timeout,
-        ) or {}
+        )
         return payload.get("properties")
 
     def get_related(
@@ -50,7 +50,7 @@ class RxNormClient:
             f"{self.base_url}/rxcui/{rxcui}/related.json",
             params={"tty": term_types},
             timeout=self.timeout,
-        ) or {}
+        )
         concepts: list[DrugConcept] = []
         for group in payload.get("relatedGroup", {}).get("conceptGroup", []) or []:
             for concept in group.get("conceptProperties") or []:
@@ -65,7 +65,7 @@ class RxNormClient:
             f"{self.base_url}/drugs.json",
             params={"name": name},
             timeout=self.timeout,
-        ) or {}
+        )
         results: list[DrugConcept] = []
         for group in payload.get("drugGroup", {}).get("conceptGroup", []) or []:
             for concept in group.get("conceptProperties") or []:
@@ -75,27 +75,40 @@ class RxNormClient:
         return results
 
     def resolve_ingredient(self, name: str) -> IngredientIdentity:
+        candidates = self.resolve_ingredient_candidates(name)
+        if len(candidates) == 1:
+            return candidates[0]
+        fallback_name = name.strip()
+        return IngredientIdentity(name=fallback_name)
+
+    def resolve_ingredient_candidates(self, name: str) -> list[IngredientIdentity]:
         fallback_name = name.strip()
         rxcui = self.find_rxcui(fallback_name)
         if not rxcui:
-            return IngredientIdentity(name=fallback_name)
+            return []
 
         properties = self.get_properties(rxcui) or {}
         if properties.get("tty") == INGREDIENT_TERM_TYPE:
-            return IngredientIdentity(
-                name=properties.get("name") or fallback_name,
-                rxcui=rxcui,
-            )
+            return [
+                IngredientIdentity(
+                    name=properties.get("name") or fallback_name,
+                    rxcui=rxcui,
+                )
+            ]
 
         related_ingredients = self.get_related(rxcui)
         if related_ingredients:
-            ingredient = related_ingredients[0]
-            return IngredientIdentity(name=ingredient.name, rxcui=ingredient.rxcui)
+            return [
+                IngredientIdentity(name=ingredient.name, rxcui=ingredient.rxcui)
+                for ingredient in related_ingredients
+            ]
 
-        return IngredientIdentity(
-            name=properties.get("name") or fallback_name,
-            rxcui=rxcui,
-        )
+        return [
+            IngredientIdentity(
+                name=properties.get("name") or fallback_name,
+                rxcui=rxcui,
+            )
+        ]
 
 
 def _to_drug_concept(concept: dict, fallback_term_type: str | None) -> DrugConcept:

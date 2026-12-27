@@ -14,7 +14,9 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "update_own_profile",
             "select_own_profile",
             "view_own_medications",
+            "manage_own_medications",
             "request_safety_check",
+            "view_own_reports",
         }
     ),
     ROLE_DOCTOR: frozenset(
@@ -27,6 +29,11 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "manage_medications",
             "run_safety_check",
             "view_alerts",
+            "review_alerts",
+            "view_audit_history",
+            "import_reference_data",
+            "review_mappings",
+            "activate_rules",
             "end_session",
         }
     ),

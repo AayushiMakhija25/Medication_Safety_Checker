@@ -3,29 +3,48 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import date
 from typing import Optional
 
 from src.data.models import DrugConcept, InteractionRecord, LabelSummary
+from src.data.sources import DATASET_VERSION, DatasetSource
 
 
 class DatasetRepository:
     def __init__(self, connection: sqlite3.Connection):
         self.connection = connection
 
-    def upsert_sources(self, sources: list[dict]) -> None:
+    def upsert_sources(self, sources: list[DatasetSource]) -> None:
         self.connection.executemany(
             """
             INSERT INTO dataset_sources (
-                name, description, source_url, license_note, project_use
+                name, description, source_url, license_note, project_use,
+                dataset_version, retrieved_at
             )
-            VALUES (:name, :description, :source_url, :license_note, :project_use)
+            VALUES (
+                :name, :description, :source_url, :license_note, :project_use,
+                :dataset_version, :retrieved_at
+            )
             ON CONFLICT(name) DO UPDATE SET
                 description=excluded.description,
                 source_url=excluded.source_url,
                 license_note=excluded.license_note,
-                project_use=excluded.project_use
+                project_use=excluded.project_use,
+                dataset_version=excluded.dataset_version,
+                retrieved_at=excluded.retrieved_at
             """,
-            sources,
+            [
+                {
+                    "name": source.name,
+                    "description": source.description,
+                    "source_url": source.source_url,
+                    "license_note": source.license_note,
+                    "project_use": source.project_use,
+                    "dataset_version": DATASET_VERSION,
+                    "retrieved_at": date.today().isoformat(),
+                }
+                for source in sources
+            ],
         )
 
     def find_ingredient_id_by_name(self, name: str) -> Optional[int]:
@@ -163,8 +182,8 @@ class DatasetRepository:
             INSERT INTO interaction_rules (
                 ingredient_a_id, ingredient_b_id, relation, description,
                 severity_if_sourced, source_name, source_url, source_record_id,
-                version, review_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                version, review_status, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
             (
                 ingredient_a_id,

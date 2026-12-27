@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 
 from src.data.ddi_corpus_client import DDICorpusClient
 from src.data.high_priority_ddi import as_interaction_records
-from src.data.models import InteractionRecord, SeedSummary
+from src.data.models import CorpusInteraction, InteractionRecord, SeedSummary
 from src.data.openfda_client import OpenFDAClient
 from src.data.rxnorm_client import RxNormClient
 from src.data.sources import (
@@ -15,13 +16,21 @@ from src.data.sources import (
     DDI_CORPUS_SOURCE_NAME,
     DDI_CORPUS_SOURCE_URL,
 )
+from src.database.audit_repository import AuditRepository
 from src.database.dataset_repository import DatasetRepository, store_search_results
-from src.database.db_connection import get_connection
 from src.exceptions import ExternalSourceError
+from src.utils.app_logging import get_logger
 
 DEFAULT_DDI_SAMPLE_SIZE = 25
 DDI_CORPUS_REVIEW_STATUS = "demo_unreviewed"
 DRUG_SEARCH_LIMIT = 3
+
+
+@dataclass
+class MedicationSeedCounts:
+    ingredients: int = 0
+    medications: int = 0
+    dosage_rules: int = 0
 
 
 class DatasetSeeder:
@@ -45,24 +54,29 @@ class DatasetSeeder:
         rxnorm_counts = self._seed_medications_and_labels(drug_names)
         high_priority_count = self._seed_interaction_records(as_interaction_records())
         ddi_corpus_count = self._seed_ddi_corpus_sample(ddi_sample_size)
+        AuditRepository(self.connection).record(
+            "seed_datasets",
+            entity_type="dataset_import",
+        )
+        get_logger().info("Dataset seed completed.")
         self.connection.commit()
         return SeedSummary(
             dataset_sources=len(DATASET_SOURCES),
-            ingredients=rxnorm_counts["ingredients"],
-            medications=rxnorm_counts["medications"],
-            dosage_rules=rxnorm_counts["dosage_rules"],
+            ingredients=rxnorm_counts.ingredients,
+            medications=rxnorm_counts.medications,
+            dosage_rules=rxnorm_counts.dosage_rules,
             high_priority_rules=high_priority_count,
             ddi_corpus_rules=ddi_corpus_count,
         )
 
-    def _seed_medications_and_labels(self, drug_names: list[str]) -> dict[str, int]:
-        counts = {"ingredients": 0, "medications": 0, "dosage_rules": 0}
+    def _seed_medications_and_labels(self, drug_names: list[str]) -> MedicationSeedCounts:
+        counts = MedicationSeedCounts()
         for name in drug_names:
             ingredient_id = self._ensure_ingredient(name)
-            counts["ingredients"] += 1
-            counts["medications"] += self._store_medications(name, ingredient_id)
+            counts.ingredients += 1
+            counts.medications += self._store_medications(name, ingredient_id)
             if self._store_label_dosage_rule(name, ingredient_id):
-                counts["dosage_rules"] += 1
+                counts.dosage_rules += 1
         return counts
 
     def _store_medications(self, name: str, ingredient_id: int) -> int:
@@ -98,7 +112,7 @@ class DatasetSeeder:
 
     def _seed_ddi_corpus_sample(self, sample_size: int) -> int:
         fetch_length = max(sample_size * 2, 40)
-        rows = self.ddi_corpus.fetch_rows(length=fetch_length, exclude_none=True)
+        rows = self.ddi_corpus.fetch_interaction_rows(length=fetch_length)
         inserted = 0
         for row in rows:
             if inserted >= sample_size:
@@ -118,41 +132,23 @@ class DatasetSeeder:
         )
 
     def _ensure_ingredient(self, name: str) -> int:
-        existing_id = self._find_ingredient_id_by_name(name)
+        existing_id = self.repository.find_ingredient_id_by_name(name.strip())
         if existing_id is not None:
             return existing_id
 
         identity = self.rxnorm.resolve_ingredient(name.strip())
-        existing_id = self._find_ingredient_id_by_rxcui(identity.rxcui)
-        if existing_id is not None:
-            return existing_id
-        return self._create_ingredient(identity.name, identity.rxcui)
-
-    def _find_ingredient_id_by_name(self, name: str) -> int | None:
-        return self.repository.find_ingredient_id_by_name(name.strip())
-
-    def _find_ingredient_id_by_rxcui(self, rxcui: str | None) -> int | None:
-        if not rxcui:
-            return None
-        return self.repository.find_ingredient_id_by_rxcui(rxcui)
-
-    def _create_ingredient(self, name: str, rxcui: str | None) -> int:
-        return self.repository.insert_ingredient(name, rxcui)
+        if identity.rxcui:
+            existing_id = self.repository.find_ingredient_id_by_rxcui(identity.rxcui)
+            if existing_id is not None:
+                return existing_id
+        return self.repository.insert_ingredient(identity.name, identity.rxcui)
 
 
 def seed_datasets(
-    *,
+    connection: sqlite3.Connection,
     ddi_sample_size: int = DEFAULT_DDI_SAMPLE_SIZE,
-    connection: sqlite3.Connection | None = None,
-) -> dict[str, int]:
-    owns_connection = connection is None
-    connection = connection or get_connection()
-    try:
-        summary = DatasetSeeder(connection).seed(ddi_sample_size)
-        return summary.__dict__
-    finally:
-        if owns_connection:
-            connection.close()
+) -> SeedSummary:
+    return DatasetSeeder(connection).seed(ddi_sample_size)
 
 
 def _literature_drug_names() -> list[str]:
@@ -161,7 +157,7 @@ def _literature_drug_names() -> list[str]:
     return sorted(names)
 
 
-def _corpus_row_to_record(row) -> InteractionRecord | None:
+def _corpus_row_to_record(row: CorpusInteraction) -> InteractionRecord | None:
     drug1 = (row.drug1 or "").strip()
     drug2 = (row.drug2 or "").strip()
     if not drug1 or not drug2:
