@@ -14,6 +14,36 @@ MIN_FULL_NAME_LENGTH = 2
 MIN_AGE = 0
 MAX_AGE = 120
 ALLOWED_SEX_VALUES = frozenset({"female", "male", "other", "unspecified"})
+ALLOWED_DOSE_UNITS = frozenset(
+    {
+        "mg",
+        "mcg",
+        "g",
+        "ml",
+        "units",
+        "tablet",
+        "tablets",
+        "capsule",
+        "capsules",
+        "puff",
+        "puffs",
+    }
+)
+ALLOWED_ROUTES = frozenset(
+    {
+        "oral",
+        "intravenous",
+        "intramuscular",
+        "subcutaneous",
+        "topical",
+        "inhalation",
+        "ophthalmic",
+        "otic",
+        "nasal",
+        "rectal",
+    }
+)
+MIN_PRODUCT_NAME_LENGTH = 2
 
 
 def validate_username(username: str) -> str:
@@ -109,6 +139,93 @@ def _age_on(born: date, today: date) -> int:
     if (today.month, today.day) < (born.month, born.day):
         years -= 1
     return years
+
+
+def validate_product_name(product_name: str) -> str:
+    cleaned = _require_text(product_name, "Product name is required.")
+    if len(cleaned) < MIN_PRODUCT_NAME_LENGTH:
+        raise ValidationError(
+            f"Product name must be at least {MIN_PRODUCT_NAME_LENGTH} characters."
+        )
+    return cleaned
+
+
+def validate_dose_value(dose_value: float | str | None) -> float:
+    if dose_value is None or str(dose_value).strip() == "":
+        raise ValidationError("Dose value is required.")
+    try:
+        parsed = float(dose_value)
+    except (TypeError, ValueError) as error:
+        raise ValidationError("Dose value must be numeric.") from error
+    if parsed <= 0:
+        raise ValidationError("Dose value must be greater than zero.")
+    return parsed
+
+
+def validate_dose_unit(dose_unit: str) -> str:
+    cleaned = _require_text(dose_unit, "Dose unit is required.").lower()
+    if cleaned in ALLOWED_DOSE_UNITS:
+        return cleaned
+    allowed = ", ".join(sorted(ALLOWED_DOSE_UNITS))
+    raise ValidationError(f"Dose unit must be one of: {allowed}.")
+
+
+def validate_route(route: str) -> str:
+    cleaned = _require_text(route, "Route is required.").lower()
+    if cleaned in ALLOWED_ROUTES:
+        return cleaned
+    allowed = ", ".join(sorted(ALLOWED_ROUTES))
+    raise ValidationError(f"Route must be one of: {allowed}.")
+
+
+def validate_frequency(frequency: str) -> str:
+    return _require_text(frequency, "Frequency is required.")
+
+
+def validate_prescriber(prescriber: str) -> str:
+    return _require_text(prescriber, "Prescriber is required.")
+
+
+def validate_required_iso_date(value: str | None, field_name: str) -> str:
+    cleaned = _validated_iso_date_text(value, field_name)
+    if cleaned is None:
+        raise ValidationError(f"{field_name} is required.")
+    return cleaned
+
+
+def validate_optional_iso_date(value: str | None, field_name: str) -> str | None:
+    return _validated_iso_date_text(value, field_name)
+
+
+def _validated_iso_date_text(value: str | None, field_name: str) -> str | None:
+    if value is None or str(value).strip() == "":
+        return None
+    cleaned = str(value).strip()
+    try:
+        datetime.strptime(cleaned, DATE_FORMAT)
+    except ValueError as error:
+        raise ValidationError(f"{field_name} must use YYYY-MM-DD.") from error
+    return cleaned
+
+
+def validate_medication_dates(
+    start_date: str, end_date: str | None
+) -> tuple[str, str | None]:
+    validated_start = validate_required_iso_date(start_date, "Start date")
+    validated_end = validate_optional_iso_date(end_date, "End date")
+    if validated_end and validated_end < validated_start:
+        raise ValidationError("End date cannot be earlier than start date.")
+    return validated_start, validated_end
+
+
+def validate_record_id(record_id: int | str, field_name: str) -> int:
+    try:
+        parsed = int(record_id)
+    except (TypeError, ValueError) as error:
+        raise ValidationError(f"{field_name} must be a whole number.") from error
+    if parsed <= 0:
+        raise ValidationError(f"{field_name} must be a positive number.")
+    return parsed
 
 
 def _require_text(value: str, message: str) -> str:
