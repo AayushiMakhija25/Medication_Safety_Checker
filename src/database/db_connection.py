@@ -4,6 +4,7 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parents[2]
 DATABASE_PATH = BASE_DIR / "medication_safety.db"
 SCHEMA_PATH = BASE_DIR / "database" / "schema.sql"
+INDEX_MARKER = "CREATE INDEX"
 
 
 def get_connection(database_path: Path | str = DATABASE_PATH) -> sqlite3.Connection:
@@ -24,12 +25,13 @@ def initialize_database(database_path: Path | str = DATABASE_PATH) -> list[str]:
     connection = get_connection(database_path)
     try:
         schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
-        connection.executescript(schema_sql)
+        tables_sql, index_marker, indexes_sql = schema_sql.partition(INDEX_MARKER)
+        connection.executescript(tables_sql)
         _ensure_patient_columns(connection)
         _ensure_interaction_rule_active_column(connection)
         _ensure_dosage_rule_review_date_column(connection)
         _ensure_dataset_source_provenance_columns(connection)
-        _ensure_indexes(connection)
+        connection.executescript(index_marker + indexes_sql)
         connection.commit()
         return list_tables(connection)
     finally:
@@ -78,34 +80,3 @@ def _ensure_dataset_source_provenance_columns(connection: sqlite3.Connection) ->
         connection.execute("ALTER TABLE dataset_sources ADD COLUMN dataset_version TEXT")
     if "retrieved_at" not in columns:
         connection.execute("ALTER TABLE dataset_sources ADD COLUMN retrieved_at TEXT")
-
-
-def _ensure_indexes(connection: sqlite3.Connection) -> None:
-    statements = (
-        "CREATE INDEX IF NOT EXISTS idx_patients_user_id ON patients(user_id)",
-        "CREATE INDEX IF NOT EXISTS idx_medications_product_name ON medications(product_name)",
-        "CREATE INDEX IF NOT EXISTS idx_medications_ingredient_id ON medications(ingredient_id)",
-        """
-        CREATE INDEX IF NOT EXISTS idx_patient_medications_patient_status
-        ON patient_medications(patient_id, status)
-        """,
-        """
-        CREATE INDEX IF NOT EXISTS idx_interaction_rules_pair_active
-        ON interaction_rules(ingredient_a_id, ingredient_b_id, active)
-        """,
-        """
-        CREATE INDEX IF NOT EXISTS idx_dosage_rules_ingredient_active
-        ON dosage_rules(ingredient_id, active)
-        """,
-        """
-        CREATE INDEX IF NOT EXISTS idx_analysis_history_patient_time
-        ON analysis_history(patient_id, analyzed_at)
-        """,
-        """
-        CREATE INDEX IF NOT EXISTS idx_safety_alerts_analysis_category
-        ON safety_alerts(analysis_id, category)
-        """,
-        "CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at)",
-    )
-    for statement in statements:
-        connection.execute(statement)
