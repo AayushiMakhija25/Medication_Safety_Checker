@@ -62,17 +62,17 @@ class DosageRuleRepository:
         )
         return cursor.lastrowid
 
-    def find_rule_by_source(
+    def has_rule_from_source(
         self, ingredient_id: int, source_url: Optional[str]
-    ) -> Optional[int]:
+    ) -> bool:
         row = self.connection.execute(
             """
-            SELECT dosage_rule_id FROM dosage_rules
+            SELECT 1 FROM dosage_rules
             WHERE ingredient_id = ? AND COALESCE(source_url, '') = COALESCE(?, '')
             """,
             (ingredient_id, source_url),
         ).fetchone()
-        return row["dosage_rule_id"] if row else None
+        return row is not None
 
 
 def _row_to_rule(row: sqlite3.Row) -> DosageRule:
@@ -87,6 +87,6 @@ def _row_to_rule(row: sqlite3.Row) -> DosageRule:
         unit=row["unit"],
         source_url=row["source_url"],
         reviewed_by=row["reviewed_by"],
-        review_date=row["review_date"] if "review_date" in row.keys() else None,
+        review_date=row["review_date"],
         active=bool(row["active"]),
     )

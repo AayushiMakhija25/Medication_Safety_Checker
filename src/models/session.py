@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Optional
 
 from src.models.user import ROLE_DOCTOR, ROLE_PATIENT, User
@@ -34,32 +33,39 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "import_reference_data",
             "review_mappings",
             "activate_rules",
-            "end_session",
         }
     ),
 }
 
 
-@dataclass
 class Session:
-    current_user: Optional[User] = None
-    selected_patient_id: Optional[int] = None
+    def __init__(self):
+        self._current_user: Optional[User] = None
+        self._selected_patient_id: Optional[int] = None
+
+    @property
+    def current_user(self) -> Optional[User]:
+        return self._current_user
+
+    @property
+    def selected_patient_id(self) -> Optional[int]:
+        return self._selected_patient_id
 
     @property
     def is_authenticated(self) -> bool:
         return self.current_user is not None
 
     def start(self, user: User) -> None:
-        self.current_user = user
-        self.selected_patient_id = user.patient_id if user.is_patient else None
+        self._current_user = user
+        self._selected_patient_id = user.patient_id if user.is_patient else None
 
     def clear(self) -> None:
-        self.current_user = None
-        self.selected_patient_id = None
+        self._current_user = None
+        self._selected_patient_id = None
 
     def select_patient(self, patient_id: int) -> None:
         self.require_authenticated()
-        self.selected_patient_id = patient_id
+        self._selected_patient_id = patient_id
 
     def require_authenticated(self) -> User:
         if self.current_user is None:

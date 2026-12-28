@@ -5,13 +5,24 @@ from __future__ import annotations
 import sqlite3
 from typing import Optional
 
-from src.models.ingredient import StoredIngredient
 from src.models.medication import Medication
 from src.models.patient_medication import (
     STATUS_ACTIVE,
     STATUS_DISCONTINUED,
+    MedicationDetails,
     PatientMedication,
 )
+
+_PATIENT_MEDICATION_SELECT = """
+    SELECT pm.patient_medication_id, pm.patient_id, pm.medication_id, pm.dose_value,
+           pm.dose_unit, pm.frequency, pm.start_date, pm.end_date, pm.prescriber,
+           pm.status, m.product_name, m.generic_name, m.ingredient_id, m.rxcui,
+           m.strength, m.dosage_form, m.route, i.name AS ingredient_name,
+           i.rxcui AS ingredient_rxcui
+    FROM patient_medications pm
+    JOIN medications m ON m.medication_id = pm.medication_id
+    LEFT JOIN ingredients i ON i.ingredient_id = m.ingredient_id
+"""
 
 
 class MedicationRepository:
@@ -33,54 +44,7 @@ class MedicationRepository:
         ).fetchone()
         return _row_to_medication(row)
 
-    def find_ingredient_by_id(self, ingredient_id: int) -> Optional[StoredIngredient]:
-        row = self.connection.execute(
-            """
-            SELECT ingredient_id, name, rxcui
-            FROM ingredients
-            WHERE ingredient_id = ?
-            """,
-            (ingredient_id,),
-        ).fetchone()
-        return _row_to_ingredient(row)
-
-    def find_ingredient_by_name(self, name: str) -> Optional[StoredIngredient]:
-        row = self.connection.execute(
-            """
-            SELECT ingredient_id, name, rxcui
-            FROM ingredients
-            WHERE lower(name) = lower(?)
-            """,
-            (name,),
-        ).fetchone()
-        return _row_to_ingredient(row)
-
-    def find_ingredient_by_rxcui(self, rxcui: str) -> Optional[StoredIngredient]:
-        row = self.connection.execute(
-            """
-            SELECT ingredient_id, name, rxcui
-            FROM ingredients
-            WHERE rxcui = ?
-            """,
-            (rxcui,),
-        ).fetchone()
-        return _row_to_ingredient(row)
-
-    def insert_ingredient(self, name: str, rxcui: Optional[str]) -> int:
-        existing = self.find_ingredient_by_name(name)
-        if existing:
-            return existing.ingredient_id
-        if rxcui:
-            by_rxcui = self.find_ingredient_by_rxcui(rxcui)
-            if by_rxcui:
-                return by_rxcui.ingredient_id
-        cursor = self.connection.execute(
-            "INSERT INTO ingredients (name, rxcui) VALUES (?, ?)",
-            (name, rxcui),
-        )
-        return cursor.lastrowid
-
-    def insert_catalog_medication(
+    def insert_medication_entry(
         self,
         *,
         product_name: str,
@@ -120,17 +84,7 @@ class MedicationRepository:
         )
 
     def insert_patient_medication(
-        self,
-        *,
-        patient_id: int,
-        medication_id: int,
-        dose_value: float,
-        dose_unit: str,
-        frequency: str,
-        start_date: str,
-        end_date: Optional[str],
-        prescriber: str,
-        status: str,
+        self, patient_id: int, medication_id: int, details: MedicationDetails
     ) -> int:
         cursor = self.connection.execute(
             """
@@ -142,13 +96,13 @@ class MedicationRepository:
             (
                 patient_id,
                 medication_id,
-                dose_value,
-                dose_unit,
-                frequency,
-                start_date,
-                end_date,
-                prescriber,
-                status,
+                details.dose_value,
+                details.dose_unit,
+                details.frequency,
+                details.start_date,
+                details.end_date,
+                details.prescriber,
+                STATUS_ACTIVE,
             ),
         )
         return cursor.lastrowid
@@ -160,7 +114,7 @@ class MedicationRepository:
             _PATIENT_MEDICATION_SELECT + " WHERE pm.patient_medication_id = ?",
             (patient_medication_id,),
         ).fetchone()
-        return _row_to_patient_medication(row)
+        return _row_to_patient_medication(row) if row else None
 
     def list_history_for_patient(self, patient_id: int) -> list[PatientMedication]:
         rows = self.connection.execute(
@@ -192,7 +146,7 @@ class MedicationRepository:
         return [_row_to_patient_medication(row) for row in rows]
 
     def update_patient_medication(self, record: PatientMedication) -> None:
-        self._detach_shared_catalog_entry(record)
+        self._detach_shared_entry(record)
         self.connection.execute(
             """
             UPDATE patient_medications
@@ -231,14 +185,14 @@ class MedicationRepository:
             ),
         )
 
-    def _detach_shared_catalog_entry(self, record: PatientMedication) -> None:
+    def _detach_shared_entry(self, record: PatientMedication) -> None:
         users = self.connection.execute(
             "SELECT COUNT(*) FROM patient_medications WHERE medication_id = ?",
             (record.medication_id,),
         ).fetchone()[0]
         if users <= 1:
             return
-        own_entry = self.insert_catalog_medication(
+        own_entry = self.insert_medication_entry(
             product_name=record.product_name,
             generic_name=record.generic_name,
             ingredient_id=record.ingredient_id,
@@ -260,29 +214,6 @@ class MedicationRepository:
         )
 
 
-_PATIENT_MEDICATION_SELECT = """
-    SELECT pm.patient_medication_id, pm.patient_id, pm.medication_id, pm.dose_value,
-           pm.dose_unit, pm.frequency, pm.start_date, pm.end_date, pm.prescriber,
-           pm.status, m.product_name, m.generic_name, m.ingredient_id, m.rxcui,
-           m.strength, m.dosage_form, m.route, i.name AS ingredient_name
-    FROM patient_medications pm
-    JOIN medications m ON m.medication_id = pm.medication_id
-    LEFT JOIN ingredients i ON i.ingredient_id = m.ingredient_id
-"""
-
-
-def _row_to_ingredient(
-    row: sqlite3.Row | None,
-) -> Optional[StoredIngredient]:
-    if row is None:
-        return None
-    return StoredIngredient(
-        ingredient_id=row["ingredient_id"],
-        name=row["name"],
-        rxcui=row["rxcui"],
-    )
-
-
 def _row_to_medication(row: sqlite3.Row | None) -> Optional[Medication]:
     if row is None:
         return None
@@ -298,11 +229,7 @@ def _row_to_medication(row: sqlite3.Row | None) -> Optional[Medication]:
     )
 
 
-def _row_to_patient_medication(
-    row: sqlite3.Row | None,
-) -> Optional[PatientMedication]:
-    if row is None:
-        return None
+def _row_to_patient_medication(row: sqlite3.Row) -> PatientMedication:
     return PatientMedication(
         patient_medication_id=row["patient_medication_id"],
         patient_id=row["patient_id"],
@@ -311,6 +238,7 @@ def _row_to_patient_medication(
         generic_name=row["generic_name"],
         ingredient_id=row["ingredient_id"],
         ingredient_name=row["ingredient_name"],
+        ingredient_rxcui=row["ingredient_rxcui"],
         rxcui=row["rxcui"],
         strength=row["strength"],
         dosage_form=row["dosage_form"],

@@ -6,6 +6,9 @@ from dataclasses import dataclass
 from typing import Optional
 
 SEVERITY_NOT_SUPPLIED = "Severity not supplied by dataset"
+SCREENING_LIMITATION = (
+    "Absence of an alert does not prove the medication list is safe."
+)
 CATEGORY_INTERACTION = "interaction"
 CATEGORY_DUPLICATE = "duplicate_ingredient"
 CATEGORY_DOSAGE = "dosage"
@@ -21,6 +24,8 @@ SEVERITY_ORDER = {
     "moderate": 1,
     "low": 2,
 }
+UNRANKED_SEVERITY = 50
+UNRANKED_CATEGORY = 99
 
 
 @dataclass(frozen=True)
@@ -37,18 +42,18 @@ class SafetyAlert:
 
     @property
     def severity_label(self) -> str:
-        if self.severity:
-            return self.severity
-        return SEVERITY_NOT_SUPPLIED
+        return self.severity or SEVERITY_NOT_SUPPLIED
 
     @property
-    def sort_key(self) -> tuple[int, int, int, int]:
-        if self.severity:
-            severity_rank = SEVERITY_ORDER.get(self.severity.lower(), 50)
-            return (
-                0,
-                severity_rank,
-                CATEGORY_ORDER.get(self.category, 99),
-                self.alert_id,
-            )
-        return (1, 0, CATEGORY_ORDER.get(self.category, 99), self.alert_id)
+    def sort_key(self) -> tuple[bool, int, int, int]:
+        severity_rank = (
+            SEVERITY_ORDER.get(self.severity.lower(), UNRANKED_SEVERITY)
+            if self.severity
+            else 0
+        )
+        return (
+            not self.severity,
+            severity_rank,
+            CATEGORY_ORDER.get(self.category, UNRANKED_CATEGORY),
+            self.alert_id,
+        )

@@ -1,73 +1,57 @@
-"""Console menus for authentication and patient management."""
+"""Top-level console menus for login, patients, and doctors."""
 
 from __future__ import annotations
 
 from getpass import getpass
 
 from src.cli.app_context import AppServices
-from src.cli.dosage_menu import run_own_dosage_check, run_selected_dosage_check
-from src.cli.duplicate_menu import run_own_duplicate_check, run_selected_duplicate_check
+from src.cli.check_runner import run_own_check, run_selected_check
+from src.cli.dosage_menu import print_dosage_result
+from src.cli.duplicate_menu import print_duplicate_result
 from src.cli.import_menu import show_import_menu
-from src.cli.interaction_menu import (
-    run_own_interaction_check,
-    run_selected_interaction_check,
-)
+from src.cli.interaction_menu import print_interaction_result
 from src.cli.medication_menu import (
     add_medication,
     discontinue_medication,
     print_medication_lists,
     update_medication,
 )
+from src.cli.patient_menu import (
+    print_patient,
+    register_patient,
+    search_patient,
+    select_own_profile,
+    select_patient,
+    update_own_profile,
+    update_searched_patient,
+)
 from src.cli.prompts import (
+    MenuOption,
     prompt_user,
-    resolve_own_patient_id,
     resolve_selected_or_searched_patient_id,
+    run_menu,
 )
 from src.cli.report_menu import (
+    acknowledge_alert,
+    print_screening_report,
     record_review_note,
-    review_alert,
-    run_own_safety_analysis,
-    run_selected_safety_analysis,
     view_audit_history,
     view_own_history,
     view_selected_history,
 )
-from src.exceptions import (
-    AuthenticationError,
-    DuplicatePatientError,
-    PatientNotFoundError,
-    ValidationError,
-)
-from src.models.patient import Patient
-from src.services.patient_service import PatientService
+from src.exceptions import AuthenticationError, PatientNotFoundError
 
 
-def print_patient(patient: Patient) -> None:
-    print(f"Patient ID: {patient.patient_id}")
-    print(f"Name: {patient.full_name}")
-    print(f"Date of birth: {patient.date_of_birth or 'not provided'}")
-    print(f"Age: {patient.age if patient.age is not None else 'not provided'}")
-    print(f"Sex: {patient.sex or 'not provided'}")
-
-
-def register_patient(patients: PatientService) -> None:
-    try:
-        patient, user = patients.register_patient(
-            full_name=prompt_user("Full name: "),
-            username=prompt_user("Username: "),
-            password=getpass("Password: "),
-            date_of_birth=prompt_user("Date of birth (YYYY-MM-DD, optional): ") or None,
-            age=prompt_user("Age (required if date of birth is blank): ") or None,
-            sex=prompt_user("Sex (female/male/other/unspecified, optional): ") or None,
-        )
-    except (ValidationError, DuplicatePatientError, AuthenticationError) as error:
-        print(f"Registration failed: {error}")
-        return
-
-    print(
-        f"Patient registered. Unique Patient ID: {patient.patient_id} "
-        f"(username={user.username})"
-    )
+def run_app_menu(app: AppServices) -> None:
+    options = [
+        MenuOption("Patient Registration", lambda: register_patient(app.patients)),
+        MenuOption("Patient Login / View Profile", lambda: login_patient(app)),
+        MenuOption("Doctor Login", lambda: login_doctor(app)),
+    ]
+    run_menu(options, "Exit", _print_app_header)
+    if app.auth.session.is_authenticated:
+        app.auth.logout()
+    print("Goodbye.")
 
 
 def login_patient(app: AppServices) -> None:
@@ -77,8 +61,8 @@ def login_patient(app: AppServices) -> None:
         user = app.auth.authenticate_patient(username, password)
         profile = app.patients.view_own_profile()
     except (AuthenticationError, PatientNotFoundError, PermissionError) as error:
-        print(f"Access denied: {error}")
-        print("Session remains unauthenticated.")
+        app.auth.session.clear()
+        _print_access_denied(error)
         return
 
     print(f"Patient authenticated: {user.username}")
@@ -92,8 +76,7 @@ def login_doctor(app: AppServices) -> None:
     try:
         user = app.auth.authenticate_doctor(username, password)
     except AuthenticationError as error:
-        print(f"Access denied: {error}")
-        print("Session remains unauthenticated.")
+        _print_access_denied(error)
         return
 
     print(f"Doctor authenticated: {user.username}")
@@ -101,188 +84,126 @@ def login_doctor(app: AppServices) -> None:
 
 
 def show_patient_menu(app: AppServices) -> None:
-    while app.auth.session.is_authenticated:
-        print("\n========== PATIENT MENU ==========")
-        print("1. View Profile")
-        print("2. Update Profile")
-        print("3. Select Profile for Screening")
-        print("4. View Medication List")
-        print("5. Add Medication")
-        print("6. Update Medication")
-        print("7. Run Safety Check")
-        print("8. View Previous Safety Reports")
-        print("9. Run Interaction Check")
-        print("10. Run Duplicate Ingredient Check")
-        print("11. Run Dosage Check")
-        print("12. Logout")
-        choice = prompt_user("Enter choice: ")
-        if choice == "1":
-            print_patient(app.patients.view_own_profile())
-        elif choice == "2":
-            update_own_profile(app.patients)
-        elif choice == "3":
-            select_own_profile(app.patients)
-        elif choice == "4":
-            _show_own_medications(app)
-        elif choice == "5":
-            add_medication(app.medications, resolve_own_patient_id(app.patients))
-        elif choice == "6":
-            update_medication(app.medications)
-        elif choice == "7":
-            run_own_safety_analysis(app.patients, app.analysis)
-        elif choice == "8":
-            view_own_history(app.patients, app.reports)
-        elif choice == "9":
-            run_own_interaction_check(app.patients, app.interactions)
-        elif choice == "10":
-            run_own_duplicate_check(app.patients, app.duplicates)
-        elif choice == "11":
-            run_own_dosage_check(app.patients, app.dosages)
-        elif choice == "12":
-            app.auth.logout()
-            print("Session ended. You are logged out.")
-            return
-        else:
-            print("Invalid option.")
+    patients = app.patients
+    options = [
+        MenuOption("View Profile", lambda: print_patient(patients.view_own_profile())),
+        MenuOption("Update Profile", lambda: update_own_profile(patients)),
+        MenuOption(
+            "Select Profile for Screening", lambda: select_own_profile(patients)
+        ),
+        MenuOption(
+            "View Medication List",
+            lambda: print_medication_lists(app.medications, patients.own_patient_id()),
+        ),
+        MenuOption(
+            "Add Medication",
+            lambda: add_medication(app.medications, patients.own_patient_id()),
+        ),
+        MenuOption("Update Medication", lambda: update_medication(app.medications)),
+        MenuOption(
+            "Run Safety Check",
+            lambda: run_own_check(
+                patients, app.analysis.run_safety_analysis, print_screening_report
+            ),
+        ),
+        MenuOption(
+            "View Previous Safety Reports",
+            lambda: view_own_history(patients, app.reports),
+        ),
+        *_check_options(app, run_own_check),
+    ]
+    _run_session_menu(
+        app, options, lambda: print("\n========== PATIENT MENU ==========")
+    )
 
 
 def show_doctor_dashboard(app: AppServices) -> None:
     app.auth.enforce_role_access("view_dashboard")
-    while app.auth.session.is_authenticated:
-        selected = app.patients.selected_patient()
-        print("\n========== DOCTOR DASHBOARD ==========")
-        if selected:
-            print(f"Selected patient: {selected.patient_id} ({selected.full_name})")
-        print("1. Search Patient")
-        print("2. View Patient Medication List")
-        print("3. Add / Update Medication")
-        print("4. Discontinue Medication")
-        print("5. Update Patient Profile")
-        print("6. Select Patient for Screening")
-        print("7. Run Medication Safety Analysis")
-        print("8. View Previous Safety Reports")
-        print("9. Acknowledge an Alert")
-        print("10. Record a Review Note")
-        print("11. View Audit History")
-        print("12. Run Interaction Check")
-        print("13. Run Duplicate Ingredient Check")
-        print("14. Run Dosage Check")
-        print("15. Import References / Activate Rules")
-        print("16. Logout")
-        choice = prompt_user("Enter choice: ")
-        if choice == "1":
-            search_patient(app.patients)
-        elif choice == "2":
-            _show_selected_medications(app)
-        elif choice == "3":
-            _doctor_add_or_update(app)
-        elif choice == "4":
-            discontinue_medication(app.medications)
-        elif choice == "5":
-            update_searched_patient(app.patients)
-        elif choice == "6":
-            select_patient(app.patients)
-        elif choice == "7":
-            run_selected_safety_analysis(app.patients, app.analysis)
-        elif choice == "8":
-            view_selected_history(app.patients, app.reports)
-        elif choice == "9":
-            review_alert(app.reports)
-        elif choice == "10":
-            record_review_note(app.reports)
-        elif choice == "11":
-            view_audit_history(app.reports)
-        elif choice == "12":
-            run_selected_interaction_check(app.patients, app.interactions)
-        elif choice == "13":
-            run_selected_duplicate_check(app.patients, app.duplicates)
-        elif choice == "14":
-            run_selected_dosage_check(app.patients, app.dosages)
-        elif choice == "15":
-            show_import_menu(app.imports)
-        elif choice == "16":
-            app.auth.logout()
-            print("Session ended. You are logged out.")
-            return
-        else:
-            print("Invalid option.")
+    patients = app.patients
+    options = [
+        MenuOption("Search Patient", lambda: search_patient(patients)),
+        MenuOption(
+            "View Patient Medication List", lambda: _show_selected_medications(app)
+        ),
+        MenuOption("Add / Update Medication", lambda: _doctor_add_or_update(app)),
+        MenuOption(
+            "Discontinue Medication", lambda: discontinue_medication(app.medications)
+        ),
+        MenuOption("Update Patient Profile", lambda: update_searched_patient(patients)),
+        MenuOption("Select Patient for Screening", lambda: select_patient(patients)),
+        MenuOption(
+            "Run Medication Safety Analysis",
+            lambda: run_selected_check(
+                patients, app.analysis.run_safety_analysis, print_screening_report
+            ),
+        ),
+        MenuOption(
+            "View Previous Safety Reports",
+            lambda: view_selected_history(patients, app.reports),
+        ),
+        MenuOption("Acknowledge an Alert", lambda: acknowledge_alert(app.reports)),
+        MenuOption("Record a Review Note", lambda: record_review_note(app.reports)),
+        MenuOption("View Audit History", lambda: view_audit_history(app.reports)),
+        *_check_options(app, run_selected_check),
+        MenuOption(
+            "Import References / Activate Rules", lambda: show_import_menu(app.imports)
+        ),
+    ]
+    _run_session_menu(app, options, lambda: _print_doctor_header(app))
 
 
-def search_patient(patients: PatientService) -> None:
-    try:
-        patient = patients.search_patient(prompt_user("Patient ID: "))
-    except (ValidationError, PatientNotFoundError, PermissionError) as error:
-        print(error)
-        return
-    print_patient(patient)
-
-
-def update_own_profile(patients: PatientService) -> None:
-    profile = patients.view_own_profile()
-    _update_profile(patients, profile.patient_id)
-
-
-def update_searched_patient(patients: PatientService) -> None:
-    _update_profile(patients, prompt_user("Patient ID: "))
-
-
-def select_own_profile(patients: PatientService) -> None:
-    profile = patients.view_own_profile()
-    selected = patients.select_patient_for_screening(profile.patient_id)
-    print(f"Selected Patient ID {selected.patient_id} for screening.")
-
-
-def select_patient(patients: PatientService) -> None:
-    try:
-        selected = patients.select_patient_for_screening(prompt_user("Patient ID: "))
-    except (ValidationError, PatientNotFoundError, PermissionError) as error:
-        print(error)
-        return
-    print(f"Selected Patient ID {selected.patient_id} for screening.")
-
-
-def run_app_menu(app: AppServices) -> None:
-    while True:
-        print("\n========================================")
-        print("MEDICATION SAFETY CHECKER")
-        print("========================================")
-        print("1. Patient Registration")
-        print("2. Patient Login / View Profile")
-        print("3. Doctor Login")
-        print("4. Exit")
-        choice = prompt_user("Enter choice: ")
-        if choice == "1":
-            register_patient(app.patients)
-        elif choice == "2":
-            login_patient(app)
-        elif choice == "3":
-            login_doctor(app)
-        elif choice == "4":
-            if app.auth.session.is_authenticated:
-                app.auth.logout()
-            print("Goodbye.")
-            return
-        else:
-            print("Invalid option.")
-
-
-def _show_own_medications(app: AppServices) -> None:
-    try:
-        print_medication_lists(
-            app.medications, resolve_own_patient_id(app.patients)
+def _check_options(app: AppServices, run_check) -> list[MenuOption]:
+    checks = (
+        (
+            "Run Interaction Check",
+            app.interactions.check_interactions,
+            print_interaction_result,
+        ),
+        (
+            "Run Duplicate Ingredient Check",
+            app.duplicates.check_duplicates,
+            print_duplicate_result,
+        ),
+        ("Run Dosage Check", app.dosages.check_dosages, print_dosage_result),
+    )
+    return [
+        MenuOption(
+            label,
+            lambda check=check, show=show: run_check(app.patients, check, show),
         )
-    except (ValidationError, PatientNotFoundError, PermissionError) as error:
-        print(error)
+        for label, check, show in checks
+    ]
+
+
+def _run_session_menu(app: AppServices, options: list[MenuOption], show_header) -> None:
+    run_menu(options, "Logout", show_header, lambda: app.auth.session.is_authenticated)
+    if app.auth.session.is_authenticated:
+        app.auth.logout()
+        print("Session ended. You are logged out.")
+
+
+def _print_app_header() -> None:
+    print("\n========================================")
+    print("MEDICATION SAFETY CHECKER")
+    print("========================================")
+
+
+def _print_doctor_header(app: AppServices) -> None:
+    selected = app.patients.selected_patient()
+    print("\n========== DOCTOR DASHBOARD ==========")
+    if selected:
+        print(f"Selected patient: {selected.patient_id} ({selected.full_name})")
+
+
+def _print_access_denied(error: Exception) -> None:
+    print(f"Access denied: {error}")
+    print("Session remains unauthenticated.")
 
 
 def _show_selected_medications(app: AppServices) -> None:
     patient_id = resolve_selected_or_searched_patient_id(app.patients)
-    if patient_id is None:
-        return
-    try:
+    if patient_id is not None:
         print_medication_lists(app.medications, patient_id)
-    except (ValidationError, PatientNotFoundError, PermissionError) as error:
-        print(error)
 
 
 def _doctor_add_or_update(app: AppServices) -> None:
@@ -291,27 +212,9 @@ def _doctor_add_or_update(app: AppServices) -> None:
     choice = prompt_user("Enter choice: ")
     if choice == "1":
         patient_id = resolve_selected_or_searched_patient_id(app.patients)
-        if patient_id is None:
-            return
-        add_medication(app.medications, patient_id)
+        if patient_id is not None:
+            add_medication(app.medications, patient_id)
     elif choice == "2":
         update_medication(app.medications)
     else:
         print("Invalid option.")
-
-
-def _update_profile(patients: PatientService, patient_id: int | str) -> None:
-    try:
-        updated = patients.update_patient(
-            patient_id,
-            full_name=prompt_user("Full name (leave blank to keep current): ") or None,
-            date_of_birth=prompt_user("Date of birth YYYY-MM-DD (blank to keep): ")
-            or None,
-            age=prompt_user("Age (blank to keep): ") or None,
-            sex=prompt_user("Sex (blank to keep): ") or None,
-        )
-    except (ValidationError, PatientNotFoundError, PermissionError) as error:
-        print(f"Update failed: {error}")
-        return
-    print("Profile updated. Patient ID unchanged.")
-    print_patient(updated)

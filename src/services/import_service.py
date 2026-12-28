@@ -16,6 +16,7 @@ from src.models.import_staging import (
 )
 from src.services.auth_service import AuthService
 from src.services.interaction_import_service import (
+    DEFAULT_DDI_SUBSET_SIZE,
     InteractionImportService,
     interaction_input_from_mapping,
 )
@@ -75,7 +76,7 @@ class ImportService:
         return self.interactions.import_high_priority_subset()
 
     def import_ddi_corpus_subset(
-        self, sample_size: int = 10
+        self, sample_size: int = DEFAULT_DDI_SUBSET_SIZE
     ) -> InteractionImportCounts:
         return self.interactions.import_ddi_corpus_subset(sample_size)
 

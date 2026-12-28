@@ -1,26 +1,10 @@
 from src.data.rxnorm_client import RxNormClient
 
-
-class FakeResponse:
-    def __init__(self, payload, status_code=200):
-        self._payload = payload
-        self.status_code = status_code
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise Exception("http error")
-
-    def json(self):
-        return self._payload
+from tests.helpers import FakeSession
 
 
-class FakeSession:
-    def __init__(self, payload):
-        self.payload = payload
-        self.headers = {}
-
-    def get(self, url, params=None, timeout=None):
-        return FakeResponse(self.payload)
+def _concepts(*concepts):
+    return {"conceptGroup": [{"tty": "IN", "conceptProperties": list(concepts)}]}
 
 
 def test_find_rxcui_returns_first_identifier():
@@ -35,3 +19,54 @@ def test_find_rxcui_returns_none_when_unmatched():
     client = RxNormClient(session=session)
 
     assert client.find_rxcui("unknown-drug") is None
+
+
+def test_resolve_ingredient_maps_brand_to_ingredient():
+    session = FakeSession(
+        routes={
+            "/rxcui.json": {"idGroup": {"rxnormId": ["202421"]}},
+            "/properties.json": {"properties": {"name": "Coumadin", "tty": "BN"}},
+            "/related.json": {
+                "relatedGroup": _concepts({"rxcui": "11289", "name": "warfarin"})
+            },
+        }
+    )
+
+    identity = RxNormClient(session=session).resolve_ingredient("Coumadin")
+
+    assert identity.name == "warfarin"
+    assert identity.rxcui == "11289"
+
+
+def test_resolve_ingredient_does_not_guess_between_candidates():
+    session = FakeSession(
+        routes={
+            "/rxcui.json": {"idGroup": {"rxnormId": ["1"]}},
+            "/properties.json": {"properties": {"name": "Combo", "tty": "BN"}},
+            "/related.json": {
+                "relatedGroup": _concepts(
+                    {"rxcui": "2", "name": "first"},
+                    {"rxcui": "3", "name": "second"},
+                )
+            },
+        }
+    )
+
+    identity = RxNormClient(session=session).resolve_ingredient("Combo")
+
+    assert identity.rxcui is None
+
+
+def test_search_drugs_respects_limit():
+    session = FakeSession(
+        {
+            "drugGroup": _concepts(
+                {"rxcui": "1", "name": "one"},
+                {"rxcui": "2", "name": "two"},
+            )
+        }
+    )
+
+    drugs = RxNormClient(session=session).search_drugs("drug", limit=1)
+
+    assert [drug.name for drug in drugs] == ["one"]

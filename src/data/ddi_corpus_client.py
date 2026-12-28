@@ -5,11 +5,18 @@ from __future__ import annotations
 import requests
 
 from src.data.http import get_json
-from src.data.models import CorpusInteraction
-from src.data.sources import DDI_CORPUS_DATASET, DDI_CORPUS_ROWS_URL
+from src.data.models import CorpusInteraction, InteractionRecord
+from src.data.sources import (
+    DATASET_VERSION,
+    DDI_CORPUS_DATASET,
+    DDI_CORPUS_ROWS_URL,
+    DDI_CORPUS_SOURCE_NAME,
+    DDI_CORPUS_SOURCE_URL,
+)
 
 CORPUS_TIMEOUT_SECONDS = 30
 NO_INTERACTION = "NONE"
+CORPUS_REVIEW_STATUS = "demo_unreviewed"
 
 
 class DDICorpusClient:
@@ -25,7 +32,7 @@ class DDICorpusClient:
         self.timeout = timeout
         self.session = session or requests.Session()
 
-    def fetch_all_rows(
+    def fetch_rows(
         self,
         *,
         split: str = "train",
@@ -58,11 +65,30 @@ class DDICorpusClient:
     ) -> list[CorpusInteraction]:
         return [
             interaction
-            for interaction in self.fetch_all_rows(
+            for interaction in self.fetch_rows(
                 split=split, offset=offset, length=length
             )
             if interaction.relation != NO_INTERACTION
         ]
+
+
+def to_interaction_record(row: CorpusInteraction) -> InteractionRecord | None:
+    drug_a = (row.drug1 or "").strip()
+    drug_b = (row.drug2 or "").strip()
+    if not drug_a or not drug_b:
+        return None
+    return InteractionRecord(
+        drug_a=drug_a,
+        drug_b=drug_b,
+        relation=row.relation,
+        description=row.sentence,
+        severity_if_sourced=None,
+        source_name=DDI_CORPUS_SOURCE_NAME,
+        source_url=DDI_CORPUS_SOURCE_URL,
+        source_record_id=row.pair_id,
+        version=DATASET_VERSION,
+        review_status=CORPUS_REVIEW_STATUS,
+    )
 
 
 def _to_corpus_interaction(row: dict) -> CorpusInteraction:

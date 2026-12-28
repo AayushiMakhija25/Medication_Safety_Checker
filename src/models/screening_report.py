@@ -6,13 +6,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from src.models.dosage import DosageCheckItem
-from src.models.interaction import SCREENING_LIMITATION
-from src.models.safety_alert import (
-    CATEGORY_DOSAGE,
-    CATEGORY_DUPLICATE,
-    CATEGORY_INTERACTION,
-    SafetyAlert,
-)
+from src.models.safety_alert import CATEGORY_ORDER, SCREENING_LIMITATION, SafetyAlert
 
 
 @dataclass(frozen=True)
@@ -50,8 +44,4 @@ class ScreeningReport:
         return [alert for alert in self.sorted_alerts() if alert.category == category]
 
     def grouped_alerts(self) -> dict[str, list[SafetyAlert]]:
-        return {
-            CATEGORY_INTERACTION: self.alerts_for(CATEGORY_INTERACTION),
-            CATEGORY_DUPLICATE: self.alerts_for(CATEGORY_DUPLICATE),
-            CATEGORY_DOSAGE: self.alerts_for(CATEGORY_DOSAGE),
-        }
+        return {category: self.alerts_for(category) for category in CATEGORY_ORDER}

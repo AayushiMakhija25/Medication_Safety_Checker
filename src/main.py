@@ -1,4 +1,7 @@
+"""Entry point for the Medication Safety Checker console application."""
+
 import argparse
+import sqlite3
 
 from src.cli.app_context import AppServices
 from src.cli.app_menu import run_app_menu
@@ -6,6 +9,7 @@ from src.data.dosage_seed import seed_demo_dosage_rules
 from src.data.loader import seed_datasets
 from src.data.models import SeedSummary
 from src.database.db_connection import get_connection, initialize_database
+from src.exceptions import ExternalSourceError
 from src.services.auth_service import AuthService
 from src.services.dosage_validator import DosageValidator
 from src.services.duplicate_checker import DuplicateChecker
@@ -35,11 +39,12 @@ def print_seed_summary(summary: SeedSummary) -> None:
         f"{summary.medications} medications, "
         f"{summary.dosage_rules} dosage rules, "
         f"{summary.high_priority_rules} high-priority rules, "
-        f"{summary.ddi_corpus_rules} DDI-corpus demo rules."
+        f"{summary.ddi_corpus_rules} DDI-corpus demo rules, "
+        f"{summary.failed_label_lookups} failed label lookups."
     )
 
 
-def build_app_services(connection) -> AppServices:
+def build_app_services(connection: sqlite3.Connection) -> AppServices:
     auth = AuthService(connection)
     patients = PatientService(auth_service=auth)
     interactions = InteractionChecker(auth, patients)
@@ -70,22 +75,29 @@ def main() -> None:
     print(f"Tables: {', '.join(tables)}")
 
     connection = get_connection()
-    app = build_app_services(connection)
-    seed_demo_dosage_rules(connection)
-    doctor = app.auth.ensure_default_doctor()
-    print(
-        f"Default doctor ready: username='{doctor.username}' "
-        f"(change password in production)."
-    )
-
-    if args.seed_datasets:
-        print("Seeding dataset sources...")
-        print_seed_summary(seed_datasets(connection))
-
     try:
+        app = build_app_services(connection)
+        seed_demo_dosage_rules(connection)
+        doctor = app.auth.ensure_default_doctor()
+        print(
+            f"Default doctor ready: username='{doctor.username}' "
+            f"(change password in production)."
+        )
+
+        if args.seed_datasets:
+            _seed_datasets(connection)
+
         run_app_menu(app)
     finally:
-        app.auth.close()
+        connection.close()
+
+
+def _seed_datasets(connection: sqlite3.Connection) -> None:
+    print("Seeding dataset sources...")
+    try:
+        print_seed_summary(seed_datasets(connection))
+    except ExternalSourceError as error:
+        print(f"Dataset seed failed: {error}")
 
 
 if __name__ == "__main__":

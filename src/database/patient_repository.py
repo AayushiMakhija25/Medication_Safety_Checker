@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
-from typing import Optional
+from typing import Any, Optional
 
-from src.models.patient import Patient
+from src.exceptions import PatientNotFoundError
+from src.models.patient import Patient, ValidatedProfile
+
 
 class PatientRepository:
     def __init__(self, connection: sqlite3.Connection):
@@ -15,50 +18,11 @@ class PatientRepository:
         self,
         *,
         user_id: int,
-        full_name: str,
-        date_of_birth: Optional[str],
-        age: Optional[int],
-        sex: Optional[str],
-        optional_profile_fields: Optional[str],
+        profile: ValidatedProfile,
+        optional_profile_fields: Optional[dict[str, Any]],
+        patient_id: Optional[int] = None,
     ) -> Patient:
         cursor = self.connection.execute(
-            """
-            INSERT INTO patients (
-                user_id, full_name, date_of_birth, age, sex,
-                optional_profile_fields
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_id,
-                full_name,
-                date_of_birth,
-                age,
-                sex,
-                optional_profile_fields,
-            ),
-        )
-        return Patient(
-            patient_id=cursor.lastrowid,
-            user_id=user_id,
-            full_name=full_name,
-            date_of_birth=date_of_birth,
-            age=age,
-            sex=sex,
-            optional_profile_fields=optional_profile_fields,
-        )
-
-    def insert_with_id(
-        self,
-        *,
-        patient_id: int,
-        user_id: int,
-        full_name: str,
-        date_of_birth: Optional[str],
-        age: Optional[int],
-        sex: Optional[str],
-        optional_profile_fields: Optional[str],
-    ) -> Patient:
-        self.connection.execute(
             """
             INSERT INTO patients (
                 patient_id, user_id, full_name, date_of_birth, age, sex,
@@ -68,22 +32,14 @@ class PatientRepository:
             (
                 patient_id,
                 user_id,
-                full_name,
-                date_of_birth,
-                age,
-                sex,
-                optional_profile_fields,
+                profile.full_name,
+                profile.date_of_birth,
+                profile.age,
+                profile.sex,
+                _encode_fields(optional_profile_fields),
             ),
         )
-        return Patient(
-            patient_id=patient_id,
-            user_id=user_id,
-            full_name=full_name,
-            date_of_birth=date_of_birth,
-            age=age,
-            sex=sex,
-            optional_profile_fields=optional_profile_fields,
-        )
+        return self._require(cursor.lastrowid)
 
     def find_by_id(self, patient_id: int) -> Optional[Patient]:
         row = self.connection.execute(
@@ -94,18 +50,6 @@ class PatientRepository:
             WHERE patient_id = ?
             """,
             (patient_id,),
-        ).fetchone()
-        return _row_to_patient(row)
-
-    def find_by_user_id(self, user_id: int) -> Optional[Patient]:
-        row = self.connection.execute(
-            """
-            SELECT patient_id, user_id, full_name, date_of_birth, age, sex,
-                   optional_profile_fields, created_at
-            FROM patients
-            WHERE user_id = ?
-            """,
-            (user_id,),
         ).fetchone()
         return _row_to_patient(row)
 
@@ -122,14 +66,17 @@ class PatientRepository:
                 patient.date_of_birth,
                 patient.age,
                 patient.sex,
-                patient.optional_profile_fields,
+                _encode_fields(patient.optional_profile_fields),
                 patient.patient_id,
             ),
         )
-        updated = self.find_by_id(patient.patient_id)
-        if updated is None:
-            raise RuntimeError(f"Patient {patient.patient_id} was not updated.")
-        return updated
+        return self._require(patient.patient_id)
+
+    def _require(self, patient_id: int) -> Patient:
+        patient = self.find_by_id(patient_id)
+        if patient is None:
+            raise PatientNotFoundError(f"Patient {patient_id} was not saved.")
+        return patient
 
 
 def _row_to_patient(row: sqlite3.Row | None) -> Optional[Patient]:
@@ -142,6 +89,14 @@ def _row_to_patient(row: sqlite3.Row | None) -> Optional[Patient]:
         date_of_birth=row["date_of_birth"],
         age=row["age"],
         sex=row["sex"],
-        optional_profile_fields=row["optional_profile_fields"],
+        optional_profile_fields=_decode_fields(row["optional_profile_fields"]),
         created_at=row["created_at"],
     )
+
+
+def _encode_fields(fields: Optional[dict[str, Any]]) -> Optional[str]:
+    return json.dumps(fields) if fields else None
+
+
+def _decode_fields(stored: Optional[str]) -> Optional[dict[str, Any]]:
+    return json.loads(stored) if stored else None

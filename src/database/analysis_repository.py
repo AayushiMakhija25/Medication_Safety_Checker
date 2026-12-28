@@ -8,8 +8,26 @@ from typing import Optional
 from src.models.dosage import DosageCheckItem
 from src.models.duplicate import DuplicateFinding
 from src.models.interaction import InteractionFinding
-from src.models.safety_alert import REVIEW_ACKNOWLEDGED, REVIEW_OPEN, SafetyAlert
+from src.models.safety_alert import (
+    CATEGORY_DOSAGE,
+    CATEGORY_DUPLICATE,
+    CATEGORY_INTERACTION,
+    REVIEW_ACKNOWLEDGED,
+    REVIEW_OPEN,
+    SafetyAlert,
+)
 from src.models.screening_report import AnalysisSummary
+
+_ANALYSIS_SELECT = """
+    SELECT analysis_id, patient_id, analyzed_at, active_medication_count,
+           alert_count, dataset_version
+    FROM analysis_history
+"""
+_ALERT_SELECT = """
+    SELECT alert_id, analysis_id, category, severity, rule_id, message,
+           source_url, review_status, review_note
+    FROM safety_alerts
+"""
 
 
 class AnalysisRepository:
@@ -36,132 +54,71 @@ class AnalysisRepository:
 
     def find_analysis(self, analysis_id: int) -> Optional[AnalysisSummary]:
         row = self.connection.execute(
-            """
-            SELECT analysis_id, patient_id, analyzed_at, active_medication_count,
-                   alert_count, dataset_version
-            FROM analysis_history
-            WHERE analysis_id = ?
-            """,
-            (analysis_id,),
+            _ANALYSIS_SELECT + " WHERE analysis_id = ?", (analysis_id,)
         ).fetchone()
-        return _row_to_analysis(row)
+        return _row_to_analysis(row) if row else None
 
     def list_analyses_for_patient(self, patient_id: int) -> list[AnalysisSummary]:
         rows = self.connection.execute(
-            """
-            SELECT analysis_id, patient_id, analyzed_at, active_medication_count,
-                   alert_count, dataset_version
-            FROM analysis_history
-            WHERE patient_id = ?
-            ORDER BY analyzed_at DESC, analysis_id DESC
-            """,
+            _ANALYSIS_SELECT
+            + " WHERE patient_id = ? ORDER BY analyzed_at DESC, analysis_id DESC",
             (patient_id,),
         ).fetchall()
-        return [_analysis_from_row(row) for row in rows]
+        return [_row_to_analysis(row) for row in rows]
 
     def insert_interaction_alert(
         self, analysis_id: int, finding: InteractionFinding
     ) -> int:
-        products = " + ".join(finding.product_names)
-        ingredients = (
-            f"{finding.pair.ingredient_a_name} + {finding.pair.ingredient_b_name}"
-        )
-        message = (
-            f"Medicines: {products}. Ingredients: {ingredients}. "
-            f"Relation: {finding.relation}. "
-            f"{finding.description or 'Matching interaction record found in imported rule set.'}"
-        )
         return self._insert_alert(
             analysis_id=analysis_id,
-            category="interaction",
-            severity=finding.severity_if_sourced,
-            rule_id=str(finding.rule_id),
-            message=message,
-            source_url=finding.source_url,
+            category=CATEGORY_INTERACTION,
+            severity=finding.rule.severity_if_sourced,
+            rule_id=str(finding.rule.rule_id),
+            message=finding.alert_message,
+            source_url=finding.rule.source_url,
         )
 
     def insert_duplicate_alert(
         self, analysis_id: int, finding: DuplicateFinding
     ) -> int:
-        products = " + ".join(finding.product_names)
-        doses = "; ".join(
-            f"{record.product_name} {record.dose_value} {record.dose_unit}"
-            for record in finding.records
-        )
-        identifier = finding.rxcui or str(finding.ingredient_id)
-        message = (
-            f"Products: {products}. Ingredient: {finding.ingredient_name} "
-            f"({identifier}). Doses: {doses}. {finding.reason}"
-        )
         return self._insert_alert(
             analysis_id=analysis_id,
-            category="duplicate_ingredient",
-            severity=None,
+            category=CATEGORY_DUPLICATE,
             rule_id=finding.rule_id,
-            message=message,
-            source_url=None,
+            message=finding.alert_message,
         )
 
     def insert_dosage_alert(self, analysis_id: int, finding: DosageCheckItem) -> int:
-        message = (
-            f"Product: {finding.product_name}. "
-            f"Entered dose: {finding.entered_dose} {finding.entered_unit}. "
-            f"Compared dose: {finding.converted_dose} {finding.rule_unit}. "
-            f"Range: {finding.min_value} to {finding.max_value} {finding.rule_unit}. "
-            f"{finding.message} Source: {finding.source_url or 'not supplied'}. "
-            f"Review date: {finding.review_date or 'not supplied'}."
-        )
         return self._insert_alert(
             analysis_id=analysis_id,
-            category="dosage",
-            severity=None,
-            rule_id=str(finding.rule_id) if finding.rule_id is not None else None,
-            message=message,
-            source_url=finding.source_url,
+            category=CATEGORY_DOSAGE,
+            rule_id=str(finding.rule.dosage_rule_id),
+            message=finding.alert_message,
+            source_url=finding.rule.source_url,
         )
 
     def list_alerts_for_analysis(self, analysis_id: int) -> list[SafetyAlert]:
         rows = self.connection.execute(
-            """
-            SELECT alert_id, analysis_id, category, severity, rule_id, message,
-                   source_url, review_status, review_note
-            FROM safety_alerts
-            WHERE analysis_id = ?
-            ORDER BY alert_id
-            """,
+            _ALERT_SELECT + " WHERE analysis_id = ? ORDER BY alert_id",
             (analysis_id,),
         ).fetchall()
         return [_row_to_alert(row) for row in rows]
 
     def find_alert(self, alert_id: int) -> Optional[SafetyAlert]:
         row = self.connection.execute(
-            """
-            SELECT alert_id, analysis_id, category, severity, rule_id, message,
-                   source_url, review_status, review_note
-            FROM safety_alerts
-            WHERE alert_id = ?
-            """,
-            (alert_id,),
+            _ALERT_SELECT + " WHERE alert_id = ?", (alert_id,)
         ).fetchone()
         return _row_to_alert(row) if row else None
 
     def acknowledge_alert(self, alert_id: int) -> None:
         self.connection.execute(
-            """
-            UPDATE safety_alerts
-            SET review_status = ?
-            WHERE alert_id = ?
-            """,
+            "UPDATE safety_alerts SET review_status = ? WHERE alert_id = ?",
             (REVIEW_ACKNOWLEDGED, alert_id),
         )
 
     def record_review_note(self, alert_id: int, review_note: str) -> None:
         self.connection.execute(
-            """
-            UPDATE safety_alerts
-            SET review_note = ?
-            WHERE alert_id = ?
-            """,
+            "UPDATE safety_alerts SET review_note = ? WHERE alert_id = ?",
             (review_note, alert_id),
         )
 
@@ -170,10 +127,10 @@ class AnalysisRepository:
         *,
         analysis_id: int,
         category: str,
-        severity: Optional[str],
-        rule_id: Optional[str],
+        rule_id: str,
         message: str,
-        source_url: Optional[str],
+        severity: Optional[str] = None,
+        source_url: Optional[str] = None,
     ) -> int:
         cursor = self.connection.execute(
             """
@@ -195,13 +152,7 @@ class AnalysisRepository:
         return cursor.lastrowid
 
 
-def _row_to_analysis(row: sqlite3.Row | None) -> Optional[AnalysisSummary]:
-    if row is None:
-        return None
-    return _analysis_from_row(row)
-
-
-def _analysis_from_row(row: sqlite3.Row) -> AnalysisSummary:
+def _row_to_analysis(row: sqlite3.Row) -> AnalysisSummary:
     return AnalysisSummary(
         analysis_id=row["analysis_id"],
         patient_id=row["patient_id"],

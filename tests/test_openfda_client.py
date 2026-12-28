@@ -1,8 +1,9 @@
 from src.data.openfda_client import OpenFDAClient
 
+from tests.helpers import FakeSession
 
-def test_extract_dosage_summary_reads_label_fields():
-    client = OpenFDAClient()
+
+def test_lookup_label_returns_summary():
     label = {
         "openfda": {
             "generic_name": ["amiodarone"],
@@ -15,9 +16,16 @@ def test_extract_dosage_summary_reads_label_fields():
         "warnings": ["Warning text"],
         "set_id": "abc",
     }
+    client = OpenFDAClient(session=FakeSession({"results": [label]}))
 
-    summary = client.extract_dosage_summary(label)
+    summary = client.lookup_label("amiodarone")
 
     assert summary.generic_name == "amiodarone"
     assert summary.route == "ORAL"
     assert "set_id:abc" in summary.source_url
+
+
+def test_lookup_label_returns_none_when_missing():
+    client = OpenFDAClient(session=FakeSession({}, status_code=404))
+
+    assert client.lookup_label("unknown") is None

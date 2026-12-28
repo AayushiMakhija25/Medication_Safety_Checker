@@ -6,6 +6,8 @@ from typing import Optional
 
 from src.exceptions import ValidationError
 
+SIGNIFICANT_DIGITS = 12
+
 UNIT_ALIASES = {
     "mg": "mg",
     "mcg": "mcg",
@@ -62,4 +64,4 @@ def convert_dose(value: float, entered_unit: str, rule_unit: str) -> float:
         raise ValidationError(
             f"No tested conversion from '{entered_unit}' to '{rule_unit}'."
         )
-    return value * factor
+    return float(f"{value * factor:.{SIGNIFICANT_DIGITS}g}")

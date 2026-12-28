@@ -2,31 +2,39 @@
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Optional
 
-from src.data.models import IngredientIdentity
 from src.data.rxnorm_client import RxNormClient
-from src.data.sources import DATASET_VERSION
-from src.database.audit_repository import AuditRepository
+from src.data.sources import DATASET_VERSION, RXNORM_SOURCE_NAME
 from src.database.dataset_repository import DatasetRepository
-from src.database.import_repository import ImportRepository
-from src.database.medication_repository import MedicationRepository
+from src.database.ingredient_repository import IngredientRepository
+from src.database.medication_staging_repository import MedicationStagingRepository
 from src.exceptions import (
     ExternalSourceError,
     ImportValidationError,
     StagingRecordNotFoundError,
 )
 from src.models.import_staging import (
+    STATUS_VALID,
+    CandidateIngredient,
     MedicationImportCounts,
     MedicationReferenceInput,
     MedicationStagingRecord,
 )
 from src.services.auth_service import AuthService
+from src.services.import_support import (
+    ImportAudit,
+    clean_text,
+    missing_fields_message,
+    parse_staging_id,
+)
+from src.services.ingredient_resolver import IngredientResolver
+from src.utils.app_logging import get_logger
 
 REQUIRED_MEDICATION_FIELDS = ("product_name", "source_name", "dataset_version")
 RXCUI_PATTERN = re.compile(r"^\d+$")
+INVALID_RXCUI_MESSAGE = "RxCUI must be a numeric identifier."
 
 SAMPLE_MEDICATION_REFERENCES = [
     MedicationReferenceInput(
@@ -34,7 +42,7 @@ SAMPLE_MEDICATION_REFERENCES = [
         generic_name="atorvastatin",
         ingredient_name="atorvastatin",
         rxcui="83367",
-        source_name="RxNorm – NLM",
+        source_name=RXNORM_SOURCE_NAME,
         source_record_id="lipitor-demo",
         dataset_version=DATASET_VERSION,
     ),
@@ -43,7 +51,7 @@ SAMPLE_MEDICATION_REFERENCES = [
         generic_name="metformin",
         ingredient_name="metformin",
         rxcui="6809",
-        source_name="RxNorm – NLM",
+        source_name=RXNORM_SOURCE_NAME,
         source_record_id="glucophage-demo",
         dataset_version=DATASET_VERSION,
     ),
@@ -58,26 +66,26 @@ class MedicationImportService:
     ):
         self.auth_service = auth_service
         self.connection = auth_service.connection
-        self.imports = ImportRepository(self.connection)
+        self.staging = MedicationStagingRepository(self.connection)
         self.catalog = DatasetRepository(self.connection)
-        self.medications = MedicationRepository(self.connection)
-        self.audit_logs = AuditRepository(self.connection)
+        self.ingredients = IngredientRepository(self.connection)
+        self.audit = ImportAudit(auth_service)
         self.rxnorm = rxnorm or RxNormClient()
+        self.resolver = IngredientResolver(self.connection, self.rxnorm)
 
     def import_references(
         self, records: list[MedicationReferenceInput]
     ) -> MedicationImportCounts:
         self.auth_service.enforce_role_access("import_reference_data")
         counts = MedicationImportCounts()
-        for record in records:
-            staged = self._stage_record(record)
-            staged.staging_id = self.imports.insert_medication_staging(staged)
-            counts.imported += 1
-            _increment_mapping_count(counts, staged.mapping_status)
-            if staged.mapping_status == "valid":
-                self._accept_valid_medication(staged)
-        self._audit("import_medication_references")
-        self.connection.commit()
+        with self.connection:
+            for record in records:
+                staged = self._stage_record(record)
+                self.staging.insert(staged)
+                counts.add(staged.mapping_status)
+                if staged.mapping_status == STATUS_VALID:
+                    self._accept_valid_medication(staged)
+            self.audit.record("import_medication_references")
         return counts
 
     def import_sample_references(self) -> MedicationImportCounts:
@@ -85,7 +93,7 @@ class MedicationImportService:
 
     def list_unresolved_mappings(self) -> list[MedicationStagingRecord]:
         self.auth_service.enforce_role_access("review_mappings")
-        return self.imports.list_unresolved_medication_staging()
+        return self.staging.list_needing_review()
 
     def approve_mapping(
         self,
@@ -94,140 +102,97 @@ class MedicationImportService:
         ingredient_name: str,
         rxcui: Optional[str] = None,
     ) -> MedicationStagingRecord:
-        self.auth_service.enforce_role_access("review_mappings")
-        record = self._require_staging(staging_id)
-        approved_name = (ingredient_name or "").strip()
-        if not approved_name:
+        record = self._require_reviewable(staging_id)
+        approved_name = clean_text(ingredient_name)
+        if approved_name is None:
             raise ImportValidationError("Approved ingredient name is required.")
-        cleaned_rxcui = _clean(rxcui)
-        if cleaned_rxcui and not RXCUI_PATTERN.fullmatch(cleaned_rxcui):
-            raise ImportValidationError("RxCUI must be a numeric identifier.")
+        cleaned_rxcui = clean_text(rxcui)
+        if _is_invalid_rxcui(cleaned_rxcui):
+            raise ImportValidationError(INVALID_RXCUI_MESSAGE)
 
-        record.ingredient_name = approved_name
-        record.rxcui = cleaned_rxcui
-        record.mapping_status = "approved"
-        record.validation_message = "Mapping approved after review."
-        self.imports.update_medication_mapping(record)
-        self._accept_valid_medication(record)
-        self._audit("approve_mapping", record.staging_id)
-        self.connection.commit()
-        return self._require_staging(record.staging_id)
+        record.approve(approved_name, cleaned_rxcui)
+        with self.connection:
+            self.staging.update_mapping(record)
+            self._accept_valid_medication(record)
+            self.audit.record("approve_mapping", record.staging_id)
+        return record
 
     def leave_mapping_unresolved(
         self, staging_id: int | str
     ) -> MedicationStagingRecord:
-        self.auth_service.enforce_role_access("review_mappings")
-        record = self._require_staging(staging_id)
-        record.mapping_status = "unresolved"
-        record.validation_message = "Left unresolved after review."
-        self.imports.update_medication_mapping(record)
-        self._audit("leave_mapping_unresolved", record.staging_id)
-        self.connection.commit()
-        return self._require_staging(record.staging_id)
+        record = self._require_reviewable(staging_id)
+        record.mark_unresolved("Left unresolved after review.")
+        with self.connection:
+            self.staging.update_mapping(record)
+            self.audit.record("leave_mapping_unresolved", record.staging_id)
+        return record
 
-    def _stage_record(
-        self, record: MedicationReferenceInput
-    ) -> MedicationStagingRecord:
-        staged = MedicationStagingRecord(
-            product_name=_clean(record.product_name),
-            generic_name=_clean(record.generic_name),
-            ingredient_name=_clean(record.ingredient_name),
-            rxcui=_clean(record.rxcui),
-            source_name=_clean(record.source_name),
-            source_record_id=_clean(record.source_record_id),
-            dataset_version=_clean(record.dataset_version),
-            mapping_status="valid",
-        )
-        missing = _missing_medication_fields(staged)
-        if missing:
-            staged.mapping_status = "invalid"
-            staged.validation_message = f"Missing required fields: {', '.join(missing)}"
-            return staged
-        if staged.rxcui and not RXCUI_PATTERN.fullmatch(staged.rxcui):
-            staged.mapping_status = "invalid"
-            staged.validation_message = "RxCUI must be a numeric identifier."
-            return staged
-        if staged.ingredient_name or staged.rxcui:
-            return staged
-        return self._map_product(staged)
-
-    def _map_product(
-        self, staged: MedicationStagingRecord
-    ) -> MedicationStagingRecord:
-        local = self._local_ingredient_for_product(staged.product_name or "")
-        if local is not None:
-            staged.ingredient_name = local.name
-            staged.rxcui = local.rxcui
-            return staged
-
-        candidates = self._lookup_candidates(staged.product_name or "")
-        if len(candidates) == 1:
-            staged.ingredient_name = candidates[0].name
-            staged.rxcui = candidates[0].rxcui
-            return staged
-        if len(candidates) > 1:
-            staged.mapping_status = "ambiguous"
-            staged.validation_message = "Multiple ingredient matches require review."
-            staged.candidate_ingredients = json.dumps(
-                [{"name": item.name, "rxcui": item.rxcui} for item in candidates]
-            )
-            return staged
-
-        staged.mapping_status = "unresolved"
-        staged.validation_message = "No ingredient mapping found."
+    def _stage_record(self, record: MedicationReferenceInput) -> MedicationStagingRecord:
+        staged = _to_staging_record(record)
+        problem = _structure_problem(staged)
+        if problem:
+            staged.mark_invalid(problem)
+        elif staged.ingredient_name is None:
+            self._map_record(staged)
         return staged
 
-    def _accept_valid_medication(self, record: MedicationStagingRecord) -> None:
-        ingredient_id = None
-        if record.ingredient_name:
-            ingredient_id = self.catalog.insert_ingredient(
-                record.ingredient_name, record.rxcui
+    def _map_record(self, staged: MedicationStagingRecord) -> None:
+        if staged.rxcui:
+            self._map_rxcui(staged)
+            return
+        local = self.resolver.find_local(staged.product_name)
+        if local is not None:
+            staged.map_to(local.name, local.rxcui)
+            return
+        self._map_from_rxnorm(staged)
+
+    def _map_rxcui(self, staged: MedicationStagingRecord) -> None:
+        known = self.ingredients.find_by_rxcui(staged.rxcui)
+        if known is None:
+            staged.mark_unresolved("No ingredient found for the supplied RxCUI.")
+            return
+        staged.map_to(known.name, known.rxcui)
+
+    def _map_from_rxnorm(self, staged: MedicationStagingRecord) -> None:
+        try:
+            candidates = self.rxnorm.resolve_ingredient_candidates(staged.product_name)
+        except ExternalSourceError as error:
+            get_logger().warning(
+                "Ingredient lookup failed for %s: %s", staged.product_name, error
             )
+            staged.mark_unresolved("Ingredient lookup failed. Review is required.")
+            return
+
+        if len(candidates) == 1:
+            staged.map_to(candidates[0].name, candidates[0].rxcui)
+        elif candidates:
+            staged.mark_ambiguous(
+                [CandidateIngredient(item.name, item.rxcui) for item in candidates]
+            )
+        else:
+            staged.mark_unresolved("No ingredient mapping found.")
+
+    def _accept_valid_medication(self, record: MedicationStagingRecord) -> None:
         self.catalog.upsert_medication(
-            product_name=record.product_name or "",
+            product_name=record.product_name,
             generic_name=record.generic_name or record.ingredient_name,
-            ingredient_id=ingredient_id,
+            ingredient_id=self.ingredients.ensure(record.ingredient_name, record.rxcui),
             rxcui=record.rxcui,
         )
 
-    def _local_ingredient_for_product(
-        self, product_name: str
-    ) -> Optional[IngredientIdentity]:
-        catalog = self.medications.find_catalog_by_product_name(product_name)
-        if catalog and catalog.ingredient_id:
-            ingredient = self.medications.find_ingredient_by_id(catalog.ingredient_id)
-            if ingredient:
-                return IngredientIdentity(
-                    name=ingredient.name, rxcui=ingredient.rxcui
-                )
-        local = self.medications.find_ingredient_by_name(product_name)
-        if local:
-            return IngredientIdentity(name=local.name, rxcui=local.rxcui)
-        return None
-
-    def _lookup_candidates(self, product_name: str) -> list[IngredientIdentity]:
-        try:
-            return self.rxnorm.resolve_ingredient_candidates(product_name)
-        except ExternalSourceError:
-            return []
-
-    def _require_staging(self, staging_id: int | str) -> MedicationStagingRecord:
-        parsed = _parse_id(staging_id)
-        record = self.imports.find_medication_staging(parsed)
+    def _require_reviewable(self, staging_id: int | str) -> MedicationStagingRecord:
+        self.auth_service.enforce_role_access("review_mappings")
+        parsed = parse_staging_id(staging_id)
+        record = self.staging.find_by_id(parsed)
         if record is None:
             raise StagingRecordNotFoundError(
                 f"No medication staging record {parsed}."
             )
+        if not record.needs_review:
+            raise ImportValidationError(
+                "Only unresolved or ambiguous mappings can be reviewed."
+            )
         return record
-
-    def _audit(self, action: str, entity_id: Optional[int] = None) -> None:
-        user = self.auth_service.session.current_user
-        self.audit_logs.record(
-            action,
-            user_id=user.user_id if user else None,
-            entity_type="dataset_import",
-            entity_id=entity_id,
-        )
 
 
 def medication_input_from_mapping(record: dict) -> MedicationReferenceInput:
@@ -242,38 +207,26 @@ def medication_input_from_mapping(record: dict) -> MedicationReferenceInput:
     )
 
 
-def _increment_mapping_count(counts: MedicationImportCounts, status: str) -> None:
-    if status == "valid":
-        counts.valid += 1
-    elif status == "invalid":
-        counts.invalid += 1
-    elif status == "ambiguous":
-        counts.ambiguous += 1
-    elif status == "unresolved":
-        counts.unresolved += 1
+def _to_staging_record(record: MedicationReferenceInput) -> MedicationStagingRecord:
+    return MedicationStagingRecord(
+        product_name=clean_text(record.product_name),
+        generic_name=clean_text(record.generic_name),
+        ingredient_name=clean_text(record.ingredient_name),
+        rxcui=clean_text(record.rxcui),
+        source_name=clean_text(record.source_name),
+        source_record_id=clean_text(record.source_record_id),
+        dataset_version=clean_text(record.dataset_version),
+    )
 
 
-def _missing_medication_fields(record: MedicationStagingRecord) -> list[str]:
-    missing = []
-    for field in REQUIRED_MEDICATION_FIELDS:
-        value = getattr(record, field)
-        if value is None or str(value).strip() == "":
-            missing.append(field)
-    return missing
+def _structure_problem(staged: MedicationStagingRecord) -> Optional[str]:
+    missing = missing_fields_message(staged, REQUIRED_MEDICATION_FIELDS)
+    if missing:
+        return missing
+    if _is_invalid_rxcui(staged.rxcui):
+        return INVALID_RXCUI_MESSAGE
+    return None
 
 
-def _clean(value) -> Optional[str]:
-    if value is None:
-        return None
-    cleaned = str(value).strip()
-    return cleaned or None
-
-
-def _parse_id(value: int | str) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError) as error:
-        raise ImportValidationError("Staging ID must be a whole number.") from error
-    if parsed <= 0:
-        raise ImportValidationError("Staging ID must be a positive number.")
-    return parsed
+def _is_invalid_rxcui(rxcui: Optional[str]) -> bool:
+    return rxcui is not None and not RXCUI_PATTERN.fullmatch(rxcui)

@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
-from src.cli.prompts import prompt_user
-from src.exceptions import MedicationNotFoundError, PatientNotFoundError, ValidationError
+from src.cli.prompts import prompt_optional, prompt_user, reported_errors
 from src.models.patient_medication import PatientMedication
 from src.services.medication_service import MedicationService
+
+UPDATE_FIELDS = (
+    ("product_name", "Product name"),
+    ("dose_value", "Dose value"),
+    ("dose_unit", "Dose unit"),
+    ("frequency", "Frequency"),
+    ("route", "Route"),
+    ("start_date", "Start date"),
+    ("end_date", "End date"),
+    ("prescriber", "Prescriber"),
+)
 
 
 def print_medication(record: PatientMedication) -> None:
@@ -27,60 +37,50 @@ def print_medication_lists(medications: MedicationService, patient_id: int) -> N
 
 
 def add_medication(medications: MedicationService, patient_id: int) -> None:
-    try:
+    with reported_errors("Could not save medication: "):
         record = medications.add_medication(
-            patient_id=patient_id,
-            product_name=prompt_user("Product name: "),
-            dose_value=prompt_user("Dose value: "),
-            dose_unit=prompt_user("Dose unit: "),
-            frequency=prompt_user("Frequency: "),
-            route=prompt_user("Route: "),
-            start_date=prompt_user("Start date (YYYY-MM-DD): "),
-            end_date=prompt_user("End date (YYYY-MM-DD, optional): ") or None,
-            prescriber=prompt_user("Prescriber: "),
-            strength=prompt_user("Strength (optional): ") or None,
+            patient_id=patient_id, **_prompt_medication_details()
         )
-    except (ValidationError, PatientNotFoundError, PermissionError) as error:
-        print(f"Could not save medication: {error}")
-        return
-
-    print("Medication saved.")
-    print_medication(record)
-    if record.ingredient_id is None:
-        print("Warning: product could not be mapped to an ingredient.")
+        print("Medication saved.")
+        print_medication(record)
+        if record.ingredient_id is None:
+            print("Warning: product could not be mapped to an ingredient.")
 
 
 def update_medication(medications: MedicationService) -> None:
-    try:
-        record = medications.update_medication(
-            prompt_user("Medication record ID: "),
-            product_name=prompt_user("Product name (blank to keep): ") or None,
-            dose_value=prompt_user("Dose value (blank to keep): ") or None,
-            dose_unit=prompt_user("Dose unit (blank to keep): ") or None,
-            frequency=prompt_user("Frequency (blank to keep): ") or None,
-            route=prompt_user("Route (blank to keep): ") or None,
-            start_date=prompt_user("Start date (blank to keep): ") or None,
-            end_date=prompt_user("End date (blank to keep): ") or None,
-            prescriber=prompt_user("Prescriber (blank to keep): ") or None,
-        )
-    except (ValidationError, MedicationNotFoundError, PermissionError) as error:
-        print(f"Could not update medication: {error}")
-        return
-    print("Medication updated. Record ID unchanged.")
-    print_medication(record)
+    with reported_errors("Could not update medication: "):
+        record_id = prompt_user("Medication record ID: ")
+        changes = {
+            field: prompt_optional(f"{label} (blank to keep): ")
+            for field, label in UPDATE_FIELDS
+        }
+        record = medications.update_medication(record_id, **changes)
+        print("Medication updated. Record ID unchanged.")
+        print_medication(record)
 
 
 def discontinue_medication(medications: MedicationService) -> None:
-    try:
+    with reported_errors("Could not discontinue medication: "):
         record = medications.discontinue_medication(
             prompt_user("Medication record ID: "),
-            prompt_user("End date (YYYY-MM-DD, blank for today): ") or None,
+            prompt_optional("End date (YYYY-MM-DD, blank for today): "),
         )
-    except (ValidationError, MedicationNotFoundError, PermissionError) as error:
-        print(f"Could not discontinue medication: {error}")
-        return
-    print("Medication discontinued and retained in history.")
-    print_medication(record)
+        print("Medication discontinued and retained in history.")
+        print_medication(record)
+
+
+def _prompt_medication_details() -> dict[str, str | None]:
+    return {
+        "product_name": prompt_user("Product name: "),
+        "dose_value": prompt_user("Dose value: "),
+        "dose_unit": prompt_user("Dose unit: "),
+        "frequency": prompt_user("Frequency: "),
+        "route": prompt_user("Route: "),
+        "start_date": prompt_user("Start date (YYYY-MM-DD): "),
+        "end_date": prompt_optional("End date (YYYY-MM-DD, optional): "),
+        "prescriber": prompt_user("Prescriber: "),
+        "strength": prompt_optional("Strength (optional): "),
+    }
 
 
 def _print_records(records: list[PatientMedication]) -> None:

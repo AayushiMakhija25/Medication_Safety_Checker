@@ -40,14 +40,15 @@ class AuditRepository:
             """,
             (limit,),
         ).fetchall()
-        return [
-            AuditEntry(
-                log_id=row["log_id"],
-                user_id=row["user_id"],
-                action=row["action"],
-                entity_type=row["entity_type"],
-                entity_id=row["entity_id"],
-                created_at=row["created_at"],
-            )
-            for row in rows
-        ]
+        return [_row_to_entry(row) for row in rows]
+
+
+def _row_to_entry(row: sqlite3.Row) -> AuditEntry:
+    return AuditEntry(
+        log_id=row["log_id"],
+        user_id=row["user_id"],
+        action=row["action"],
+        entity_type=row["entity_type"],
+        entity_id=row["entity_id"],
+        created_at=row["created_at"],
+    )

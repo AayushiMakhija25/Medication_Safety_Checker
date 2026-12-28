@@ -4,19 +4,16 @@ from __future__ import annotations
 
 from typing import Optional
 
-from src.data.ddi_corpus_client import DDICorpusClient
+from src.data.ddi_corpus_client import DDICorpusClient, to_interaction_record
 from src.data.high_priority_ddi import as_interaction_records
-from src.data.models import CorpusInteraction
-from src.data.sources import (
-    DATASET_VERSION,
-    DDI_CORPUS_SOURCE_NAME,
-    DDI_CORPUS_SOURCE_URL,
-)
-from src.database.audit_repository import AuditRepository
-from src.database.dataset_repository import DatasetRepository
-from src.database.import_repository import ImportRepository
+from src.data.models import InteractionRecord
+from src.database.ingredient_repository import IngredientRepository
+from src.database.interaction_rule_repository import InteractionRuleRepository
+from src.database.interaction_staging_repository import InteractionStagingRepository
 from src.exceptions import ImportValidationError, StagingRecordNotFoundError
 from src.models.import_staging import (
+    REVIEW_REVIEWED,
+    STATUS_INVALID,
     ActivatedRuleSummary,
     InteractionImportCounts,
     InteractionReferenceInput,
@@ -24,6 +21,12 @@ from src.models.import_staging import (
     RuleValidationCounts,
 )
 from src.services.auth_service import AuthService
+from src.services.import_support import (
+    ImportAudit,
+    clean_text,
+    missing_fields_message,
+    parse_staging_id,
+)
 
 ALLOWED_RELATIONS = frozenset(
     {"MECHANISM", "EFFECT", "ADVISE", "INT", "CONTRAINDICATED"}
@@ -37,6 +40,7 @@ REQUIRED_INTERACTION_FIELDS = (
     "version",
 )
 DEFAULT_DDI_SUBSET_SIZE = 10
+MIN_DDI_FETCH_LENGTH = 20
 
 
 class InteractionImportService:
@@ -47,9 +51,10 @@ class InteractionImportService:
     ):
         self.auth_service = auth_service
         self.connection = auth_service.connection
-        self.imports = ImportRepository(self.connection)
-        self.catalog = DatasetRepository(self.connection)
-        self.audit_logs = AuditRepository(self.connection)
+        self.staging = InteractionStagingRepository(self.connection)
+        self.rules = InteractionRuleRepository(self.connection)
+        self.ingredients = IngredientRepository(self.connection)
+        self.audit = ImportAudit(auth_service)
         self.ddi_corpus = ddi_corpus or DDICorpusClient()
 
     def import_subset(
@@ -57,171 +62,103 @@ class InteractionImportService:
     ) -> InteractionImportCounts:
         self.auth_service.enforce_role_access("import_reference_data")
         counts = InteractionImportCounts()
-        for record in records:
-            staged = self._stage_record(record)
-            self.imports.insert_interaction_staging(staged)
-            counts.staged += 1
-            if staged.validation_status == "invalid":
-                counts.invalid += 1
-        self._audit("import_interaction_subset")
-        self.connection.commit()
+        with self.connection:
+            for record in records:
+                staged = _to_staging_record(record)
+                self.staging.insert(staged)
+                counts.staged += 1
+                if staged.validation_status == STATUS_INVALID:
+                    counts.invalid += 1
+            self.audit.record("import_interaction_subset")
         return counts
 
     def import_high_priority_subset(self) -> InteractionImportCounts:
-        records = [
-            InteractionReferenceInput(
-                ingredient_a_name=item.drug_a,
-                ingredient_b_name=item.drug_b,
-                relation=item.relation,
-                description=item.description,
-                severity_if_sourced=item.severity_if_sourced,
-                source_name=item.source_name,
-                source_url=item.source_url,
-                source_record_id=item.source_record_id,
-                version=item.version,
-            )
-            for item in as_interaction_records()
-        ]
-        return self.import_subset(records)
+        return self.import_subset(
+            [_to_reference_input(item) for item in as_interaction_records()]
+        )
 
     def import_ddi_corpus_subset(
         self, sample_size: int = DEFAULT_DDI_SUBSET_SIZE
     ) -> InteractionImportCounts:
         self.auth_service.enforce_role_access("import_reference_data")
-        fetch_length = max(sample_size * 2, 20)
+        fetch_length = max(sample_size * 2, MIN_DDI_FETCH_LENGTH)
         rows = self.ddi_corpus.fetch_interaction_rows(length=fetch_length)
-        records = []
-        for row in rows:
-            if len(records) >= sample_size:
-                break
-            converted = _corpus_row_to_input(row)
-            if converted is None:
-                continue
-            records.append(converted)
-        return self.import_subset(records)
+        converted = (to_interaction_record(row) for row in rows)
+        records = [_to_reference_input(item) for item in converted if item]
+        return self.import_subset(records[:sample_size])
 
     def validate_staged_rules(self) -> RuleValidationCounts:
         self.auth_service.enforce_role_access("import_reference_data")
         counts = RuleValidationCounts()
-        for record in self.imports.list_interaction_staging():
-            if record.review_status == "activated":
-                continue
-            validated = self._validate_record(record)
-            self.imports.update_interaction_validation(validated)
-            if validated.validation_status == "valid":
-                counts.valid += 1
-            else:
-                counts.invalid += 1
-        self._audit("validate_staged_rules")
-        self.connection.commit()
+        with self.connection:
+            for record in self.staging.list_all():
+                if record.is_activated:
+                    continue
+                self._validate(record)
+                self.staging.update_validation(record)
+                if record.is_valid:
+                    counts.valid += 1
+                else:
+                    counts.invalid += 1
+            self.audit.record("validate_staged_rules")
         return counts
 
     def list_staged_rules(self) -> list[InteractionStagingRecord]:
         self.auth_service.enforce_role_access("activate_rules")
-        return self.imports.list_interaction_staging()
+        return self.staging.list_all()
 
     def review_staged_rule(self, staging_id: int | str) -> InteractionStagingRecord:
         self.auth_service.enforce_role_access("activate_rules")
         record = self._require_staging(staging_id)
-        if record.validation_status != "valid":
+        if not record.is_valid:
             raise ImportValidationError("Only validated rules can be reviewed.")
-        self.imports.mark_interaction_reviewed(record.staging_id)
-        self._audit("review_interaction_rule", record.staging_id)
-        self.connection.commit()
+        if record.is_activated:
+            raise ImportValidationError("Rule is already activated.")
+        with self.connection:
+            self.staging.mark_reviewed(record.staging_id)
+            self.audit.record("review_interaction_rule", record.staging_id)
         return self._require_staging(record.staging_id)
 
     def activate_rule(self, staging_id: int | str) -> InteractionStagingRecord:
         self.auth_service.enforce_role_access("activate_rules")
         record = self._require_staging(staging_id)
-        if record.validation_status != "valid":
+        if not record.is_valid:
             raise ImportValidationError("Only validated rules can be activated.")
-        if record.review_status not in {"reviewed", "activated"}:
-            raise ImportValidationError("Rule must be reviewed before activation.")
-        if record.activated_rule_id:
+        if record.is_activated:
             return record
+        if record.review_status != REVIEW_REVIEWED:
+            raise ImportValidationError("Rule must be reviewed before activation.")
 
-        existing_id = self.imports.find_active_rule_id(record)
-        rule_id = existing_id or self.imports.insert_active_rule(record)
-        self.imports.mark_interaction_activated(record.staging_id, rule_id)
-        self._audit("activate_interaction_rule", record.staging_id)
-        self.connection.commit()
+        with self.connection:
+            rule_id = self.rules.find_active_rule_id(record) or (
+                self.rules.insert_active_rule(record)
+            )
+            self.staging.mark_activated(record.staging_id, rule_id)
+            self.audit.record("activate_interaction_rule", record.staging_id)
         return self._require_staging(record.staging_id)
 
     def list_active_rules(self) -> list[ActivatedRuleSummary]:
         self.auth_service.enforce_role_access("activate_rules")
-        return self.imports.list_active_rules()
+        return self.rules.list_active_rules()
 
-    def _stage_record(
-        self, record: InteractionReferenceInput
-    ) -> InteractionStagingRecord:
-        staged = InteractionStagingRecord(
-            ingredient_a_name=_clean(record.ingredient_a_name),
-            ingredient_b_name=_clean(record.ingredient_b_name),
-            relation=(_clean(record.relation) or "").upper() or None,
-            description=_clean(record.description),
-            severity_if_sourced=_clean(record.severity_if_sourced),
-            source_name=_clean(record.source_name),
-            source_url=_clean(record.source_url),
-            source_record_id=_clean(record.source_record_id),
-            version=_clean(record.version),
-            validation_status="pending",
-            validation_message="Staged for validation.",
-            review_status="staged",
+    def _validate(self, record: InteractionStagingRecord) -> None:
+        problem = _rule_problem(record)
+        if problem:
+            record.mark_invalid(problem)
+            return
+        record.mark_valid(
+            self.ingredients.ensure(record.ingredient_a_name, None),
+            self.ingredients.ensure(record.ingredient_b_name, None),
         )
-        missing = _missing_interaction_fields(staged)
-        if missing:
-            staged.validation_status = "invalid"
-            staged.validation_message = f"Missing required fields: {', '.join(missing)}"
-        return staged
-
-    def _validate_record(
-        self, record: InteractionStagingRecord
-    ) -> InteractionStagingRecord:
-        missing = _missing_interaction_fields(record)
-        if missing:
-            record.validation_status = "invalid"
-            record.validation_message = f"Missing required fields: {', '.join(missing)}"
-            return record
-        if record.relation not in ALLOWED_RELATIONS:
-            record.validation_status = "invalid"
-            record.validation_message = "Relation is not in the allowed set."
-            return record
-        if record.ingredient_a_name.lower() == record.ingredient_b_name.lower():
-            record.validation_status = "invalid"
-            record.validation_message = (
-                "Interaction pair must contain two different ingredients."
-            )
-            return record
-
-        record.ingredient_a_id = self._ensure_ingredient_id(record.ingredient_a_name)
-        record.ingredient_b_id = self._ensure_ingredient_id(record.ingredient_b_name)
-        record.validation_status = "valid"
-        record.validation_message = "Rule structure is valid."
-        return record
-
-    def _ensure_ingredient_id(self, name: str) -> int:
-        existing = self.catalog.find_ingredient_id_by_name(name)
-        if existing is not None:
-            return existing
-        return self.catalog.insert_ingredient(name, None)
 
     def _require_staging(self, staging_id: int | str) -> InteractionStagingRecord:
-        parsed = _parse_id(staging_id)
-        record = self.imports.find_interaction_staging(parsed)
+        parsed = parse_staging_id(staging_id)
+        record = self.staging.find_by_id(parsed)
         if record is None:
             raise StagingRecordNotFoundError(
                 f"No interaction staging record {parsed}."
             )
         return record
-
-    def _audit(self, action: str, entity_id: Optional[int] = None) -> None:
-        user = self.auth_service.session.current_user
-        self.audit_logs.record(
-            action,
-            user_id=user.user_id if user else None,
-            entity_type="dataset_import",
-            entity_id=entity_id,
-        )
 
 
 def interaction_input_from_mapping(record: dict) -> InteractionReferenceInput:
@@ -238,45 +175,45 @@ def interaction_input_from_mapping(record: dict) -> InteractionReferenceInput:
     )
 
 
-def _corpus_row_to_input(row: CorpusInteraction) -> Optional[InteractionReferenceInput]:
-    drug_a = (row.drug1 or "").strip()
-    drug_b = (row.drug2 or "").strip()
-    if not drug_a or not drug_b:
-        return None
+def _to_reference_input(record: InteractionRecord) -> InteractionReferenceInput:
     return InteractionReferenceInput(
-        ingredient_a_name=drug_a,
-        ingredient_b_name=drug_b,
-        relation=row.relation,
-        description=row.sentence,
-        severity_if_sourced=None,
-        source_name=DDI_CORPUS_SOURCE_NAME,
-        source_url=DDI_CORPUS_SOURCE_URL,
-        source_record_id=row.pair_id,
-        version=DATASET_VERSION,
+        ingredient_a_name=record.drug_a,
+        ingredient_b_name=record.drug_b,
+        relation=record.relation,
+        description=record.description,
+        severity_if_sourced=record.severity_if_sourced,
+        source_name=record.source_name,
+        source_url=record.source_url,
+        source_record_id=record.source_record_id,
+        version=record.version,
     )
 
 
-def _missing_interaction_fields(record: InteractionStagingRecord) -> list[str]:
-    missing = []
-    for field in REQUIRED_INTERACTION_FIELDS:
-        value = getattr(record, field)
-        if value is None or str(value).strip() == "":
-            missing.append(field)
-    return missing
+def _to_staging_record(record: InteractionReferenceInput) -> InteractionStagingRecord:
+    relation = clean_text(record.relation)
+    staged = InteractionStagingRecord(
+        ingredient_a_name=clean_text(record.ingredient_a_name),
+        ingredient_b_name=clean_text(record.ingredient_b_name),
+        relation=relation.upper() if relation else None,
+        description=clean_text(record.description),
+        severity_if_sourced=clean_text(record.severity_if_sourced),
+        source_name=clean_text(record.source_name),
+        source_url=clean_text(record.source_url),
+        source_record_id=clean_text(record.source_record_id),
+        version=clean_text(record.version),
+    )
+    missing = missing_fields_message(staged, REQUIRED_INTERACTION_FIELDS)
+    if missing:
+        staged.mark_invalid(missing)
+    return staged
 
 
-def _clean(value) -> Optional[str]:
-    if value is None:
-        return None
-    cleaned = str(value).strip()
-    return cleaned or None
-
-
-def _parse_id(value: int | str) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError) as error:
-        raise ImportValidationError("Staging ID must be a whole number.") from error
-    if parsed <= 0:
-        raise ImportValidationError("Staging ID must be a positive number.")
-    return parsed
+def _rule_problem(record: InteractionStagingRecord) -> Optional[str]:
+    missing = missing_fields_message(record, REQUIRED_INTERACTION_FIELDS)
+    if missing:
+        return missing
+    if record.relation not in ALLOWED_RELATIONS:
+        return "Relation is not in the allowed set."
+    if record.ingredient_a_name.lower() == record.ingredient_b_name.lower():
+        return "Interaction pair must contain two different ingredients."
+    return None

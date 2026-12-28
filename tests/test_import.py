@@ -1,7 +1,8 @@
 import pytest
 
 from src.data.models import IngredientIdentity
-from src.exceptions import ImportValidationError
+from src.database.ingredient_repository import IngredientRepository
+from src.exceptions import ExternalSourceError, ImportValidationError
 from src.services.auth_service import AuthService
 from src.services.import_service import ImportService
 from src.services.patient_service import PatientService
@@ -9,10 +10,16 @@ from src.services.patient_service import PatientService
 from tests.helpers import FakeDDICorpus, FakeRxNorm
 
 
-def _doctor_imports(connection):
+@pytest.fixture()
+def doctor(connection):
     auth = AuthService(connection)
     auth.ensure_default_doctor("doc1", "docpass1")
     auth.authenticate_doctor("doc1", "docpass1")
+    return auth
+
+
+@pytest.fixture()
+def imports(doctor):
     rxnorm = FakeRxNorm(
         {
             "lipitor": [IngredientIdentity(name="atorvastatin", rxcui="83367")],
@@ -22,8 +29,7 @@ def _doctor_imports(connection):
             ],
         }
     )
-    imports = ImportService(auth, rxnorm=rxnorm, ddi_corpus=FakeDDICorpus())
-    return auth, imports
+    return ImportService(doctor, rxnorm=rxnorm, ddi_corpus=FakeDDICorpus())
 
 
 def _valid_medication(**overrides):
@@ -40,6 +46,18 @@ def _valid_medication(**overrides):
     return record
 
 
+def _unmapped_medication(product_name, **overrides):
+    fields = {
+        "product_name": product_name,
+        "generic_name": None,
+        "ingredient_name": None,
+        "rxcui": None,
+        "source_record_id": product_name,
+    }
+    fields.update(overrides)
+    return _valid_medication(**fields)
+
+
 def _valid_interaction(**overrides):
     record = {
         "ingredient_a_name": "warfarin",
@@ -54,9 +72,13 @@ def _valid_interaction(**overrides):
     return record
 
 
-def test_uc18_imports_standardized_medication_references(connection):
-    _auth, imports = _doctor_imports(connection)
+def _validated_rule_id(imports):
+    imports.import_interaction_subset([_valid_interaction()])
+    imports.validate_staged_rules()
+    return imports.list_staged_rules()[0].staging_id
 
+
+def test_uc18_imports_standardized_medication_references(connection, imports):
     counts = imports.import_medication_references([_valid_medication()])
 
     staged = connection.execute(
@@ -72,9 +94,7 @@ def test_uc18_imports_standardized_medication_references(connection):
     assert catalog["product_name"] == "Lipitor"
 
 
-def test_uc19_rejects_medication_records_with_invalid_structure(connection):
-    _auth, imports = _doctor_imports(connection)
-
+def test_uc19_rejects_medication_records_with_invalid_structure(connection, imports):
     counts = imports.import_medication_references(
         [_valid_medication(source_name="", rxcui="not-a-number")]
     )
@@ -90,67 +110,65 @@ def test_uc19_rejects_medication_records_with_invalid_structure(connection):
     assert catalog_count["total"] == 0
 
 
-def test_uc20_marks_ambiguous_mappings_instead_of_guessing(connection):
-    _auth, imports = _doctor_imports(connection)
-
-    counts = imports.import_medication_references(
-        [
-            _valid_medication(
-                product_name="combo-pack",
-                generic_name=None,
-                ingredient_name=None,
-                rxcui=None,
-            )
-        ]
-    )
-    unresolved = imports.list_unresolved_mappings()
+def test_uc20_marks_ambiguous_mappings_instead_of_guessing(imports):
+    counts = imports.import_medication_references([_unmapped_medication("combo-pack")])
+    pending = imports.list_unresolved_mappings()[0]
 
     assert counts.ambiguous == 1
-    assert unresolved[0].mapping_status == "ambiguous"
-    assert "ingredient-a" in unresolved[0].candidate_ingredients
+    assert pending.mapping_status == "ambiguous"
+    assert pending.candidate_ingredients[0].name == "ingredient-a"
 
-    unresolved_counts = imports.import_medication_references(
-        [
-            _valid_medication(
-                product_name="unknown-brand",
-                generic_name=None,
-                ingredient_name=None,
-                rxcui=None,
-                source_record_id="unknown-1",
-            )
-        ]
+
+def test_uc20_marks_unknown_products_unresolved(imports):
+    counts = imports.import_medication_references(
+        [_unmapped_medication("unknown-brand")]
     )
-    assert unresolved_counts.unresolved == 1
+
+    assert counts.unresolved == 1
 
 
-def test_uc21_approves_or_leaves_unresolved_mappings(connection):
-    _auth, imports = _doctor_imports(connection)
+def test_known_rxcui_is_mapped_to_its_ingredient(connection, imports):
+    ingredient_id = IngredientRepository(connection).ensure("warfarin", "11289")
+
+    counts = imports.import_medication_references(
+        [_unmapped_medication("Coumadin", rxcui="11289")]
+    )
+    catalog = connection.execute("SELECT ingredient_id FROM medications").fetchone()
+
+    assert counts.valid == 1
+    assert catalog["ingredient_id"] == ingredient_id
+
+
+def test_unknown_rxcui_is_left_for_review(imports):
+    counts = imports.import_medication_references(
+        [_unmapped_medication("Mystery", rxcui="999")]
+    )
+
+    assert counts.unresolved == 1
+
+
+def test_failed_lookup_is_reported_for_review(doctor):
+    class OfflineRxNorm:
+        def resolve_ingredient_candidates(self, name):
+            raise ExternalSourceError("offline")
+
+    imports = ImportService(doctor, rxnorm=OfflineRxNorm(), ddi_corpus=FakeDDICorpus())
+    imports.import_medication_references([_unmapped_medication("Mystery")])
+
+    pending = imports.list_unresolved_mappings()[0]
+    assert "lookup failed" in pending.validation_message
+
+
+def test_uc21_approves_or_leaves_unresolved_mappings(connection, imports):
     imports.import_medication_references(
-        [
-            _valid_medication(
-                product_name="unknown-brand",
-                generic_name=None,
-                ingredient_name=None,
-                rxcui=None,
-                source_record_id="unknown-1",
-            ),
-            _valid_medication(
-                product_name="combo-pack",
-                generic_name=None,
-                ingredient_name=None,
-                rxcui=None,
-                source_record_id="combo-1",
-            ),
-        ]
+        [_unmapped_medication("unknown-brand"), _unmapped_medication("combo-pack")]
     )
-    rows = imports.list_unresolved_mappings()
-    unknown_id = next(row.staging_id for row in rows if row.product_name == "unknown-brand")
-    combo_id = next(row.staging_id for row in rows if row.product_name == "combo-pack")
+    unknown, combo = imports.list_unresolved_mappings()
 
     approved = imports.approve_mapping(
-        unknown_id, ingredient_name="demo-ingredient", rxcui="99"
+        unknown.staging_id, ingredient_name="demo-ingredient", rxcui="99"
     )
-    left = imports.leave_mapping_unresolved(combo_id)
+    left = imports.leave_mapping_unresolved(combo.staging_id)
 
     assert approved.mapping_status == "approved"
     assert left.mapping_status == "unresolved"
@@ -160,93 +178,83 @@ def test_uc21_approves_or_leaves_unresolved_mappings(connection):
     assert catalog["ingredient_id"] is not None
 
 
-def test_uc22_stages_interaction_subset_before_activation(connection):
-    _auth, imports = _doctor_imports(connection)
+def test_invalid_records_cannot_be_reviewed(imports):
+    imports.import_medication_references([_valid_medication(product_name="")])
 
+    with pytest.raises(ImportValidationError):
+        imports.approve_mapping(1, ingredient_name="aspirin")
+    with pytest.raises(ImportValidationError):
+        imports.leave_mapping_unresolved(1)
+
+
+def test_uc22_stages_interaction_subset_before_activation(imports):
     counts = imports.import_ddi_corpus_subset(sample_size=1)
-    staged = connection.execute(
-        "SELECT validation_status, review_status FROM interaction_import_staging"
-    ).fetchone()
-    active_count = connection.execute(
-        "SELECT COUNT(*) AS total FROM interaction_rules WHERE active = 1"
-    ).fetchone()
+    staged = imports.list_staged_rules()[0]
 
     assert counts.staged == 1
-    assert staged["validation_status"] == "pending"
-    assert staged["review_status"] == "staged"
-    assert active_count["total"] == 0
+    assert staged.validation_status == "pending"
+    assert staged.review_status == "staged"
+    assert imports.list_active_rules() == []
 
 
-def test_uc23_validates_interaction_rules_before_use(connection):
-    _auth, imports = _doctor_imports(connection)
+def test_uc23_validates_interaction_rules_before_use(imports):
     imports.import_interaction_subset(
         [
             _valid_interaction(),
-            _valid_interaction(
-                relation="NONE",
-                source_record_id="pair-none",
-            ),
+            _valid_interaction(relation="NONE", source_record_id="pair-none"),
         ]
     )
 
     counts = imports.validate_staged_rules()
-    rows = {
-        row["source_record_id"]: row["validation_status"]
-        for row in connection.execute(
-            "SELECT source_record_id, validation_status FROM interaction_import_staging"
-        )
+    statuses = {
+        row.source_record_id: row.validation_status
+        for row in imports.list_staged_rules()
     }
 
     assert counts.valid == 1
     assert counts.invalid == 1
-    assert rows["pair-1"] == "valid"
-    assert rows["pair-none"] == "invalid"
+    assert statuses["pair-1"] == "valid"
+    assert statuses["pair-none"] == "invalid"
 
 
-def test_uc24_activates_only_reviewed_valid_rules(connection):
-    _auth, imports = _doctor_imports(connection)
-    imports.import_interaction_subset([_valid_interaction()])
-    imports.validate_staged_rules()
-    staging_id = connection.execute(
-        "SELECT staging_id FROM interaction_import_staging"
-    ).fetchone()["staging_id"]
+def test_uc24_activates_only_reviewed_valid_rules(imports):
+    staging_id = _validated_rule_id(imports)
 
     with pytest.raises(ImportValidationError):
         imports.activate_rule(staging_id)
 
     imports.review_staged_rule(staging_id)
     activated = imports.activate_rule(staging_id)
-    active_rules = imports.list_active_rules()
+    active_rule = imports.list_active_rules()[0]
 
     assert activated.review_status == "activated"
-    assert activated.activated_rule_id == active_rules[0].rule_id
-    assert active_rules[0].active == 1
+    assert activated.activated_rule_id == active_rule.rule_id
+    assert active_rule.ingredient_a_name == "warfarin"
 
 
-def test_import_reuses_the_matching_existing_ingredient(connection):
-    _auth, imports = _doctor_imports(connection)
-    connection.execute(
-        "INSERT INTO ingredients (name, rxcui) VALUES ('atorvastatin', '83367')"
-    )
-    connection.execute(
-        "INSERT INTO ingredients (name, rxcui) VALUES ('amiodarone', '703')"
-    )
+def test_activated_rule_cannot_be_reviewed_again(imports):
+    staging_id = _validated_rule_id(imports)
+    imports.review_staged_rule(staging_id)
+    imports.activate_rule(staging_id)
+
+    with pytest.raises(ImportValidationError):
+        imports.review_staged_rule(staging_id)
+
+
+def test_import_reuses_the_matching_existing_ingredient(connection, imports):
+    ingredients = IngredientRepository(connection)
+    expected_id = ingredients.ensure("atorvastatin", "83367")
+    ingredients.ensure("amiodarone", "703")
 
     imports.import_medication_references([_valid_medication()])
 
     mapping = connection.execute(
-        """
-        SELECT i.name FROM medications m
-        JOIN ingredients i ON i.ingredient_id = m.ingredient_id
-        WHERE m.product_name = 'Lipitor'
-        """
+        "SELECT ingredient_id FROM medications WHERE product_name = 'Lipitor'"
     ).fetchone()
-    assert mapping["name"] == "atorvastatin"
+    assert mapping["ingredient_id"] == expected_id
 
 
-def test_import_keeps_brands_that_share_an_ingredient(connection):
-    _auth, imports = _doctor_imports(connection)
-
+def test_import_keeps_brands_that_share_an_ingredient(connection, imports):
     imports.import_medication_references(
         [_valid_medication(), _valid_medication(product_name="Atorva")]
     )

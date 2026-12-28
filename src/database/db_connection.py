@@ -6,6 +6,20 @@ DATABASE_PATH = BASE_DIR / "medication_safety.db"
 SCHEMA_PATH = BASE_DIR / "database" / "schema.sql"
 INDEX_MARKER = "CREATE INDEX"
 
+MIGRATED_COLUMNS = {
+    "patients": {
+        "user_id": "INTEGER",
+        "age": "INTEGER",
+        "sex": "TEXT",
+    },
+    "interaction_rules": {"active": "INTEGER NOT NULL DEFAULT 0"},
+    "dosage_rules": {"review_date": "TEXT"},
+    "dataset_sources": {
+        "dataset_version": "TEXT",
+        "retrieved_at": "TEXT",
+    },
+}
+
 
 def get_connection(database_path: Path | str = DATABASE_PATH) -> sqlite3.Connection:
     connection = sqlite3.connect(database_path)
@@ -27,10 +41,8 @@ def initialize_database(database_path: Path | str = DATABASE_PATH) -> list[str]:
         schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
         tables_sql, index_marker, indexes_sql = schema_sql.partition(INDEX_MARKER)
         connection.executescript(tables_sql)
-        _ensure_patient_columns(connection)
-        _ensure_interaction_rule_active_column(connection)
-        _ensure_dosage_rule_review_date_column(connection)
-        _ensure_dataset_source_provenance_columns(connection)
+        for table, columns in MIGRATED_COLUMNS.items():
+            _add_missing_columns(connection, table, columns)
         connection.executescript(index_marker + indexes_sql)
         connection.commit()
         return list_tables(connection)
@@ -38,45 +50,13 @@ def initialize_database(database_path: Path | str = DATABASE_PATH) -> list[str]:
         connection.close()
 
 
-def _ensure_patient_columns(connection: sqlite3.Connection) -> None:
-    columns = {
+def _add_missing_columns(
+    connection: sqlite3.Connection, table: str, columns: dict[str, str]
+) -> None:
+    existing = {
         row["name"]
-        for row in connection.execute("PRAGMA table_info(patients)").fetchall()
+        for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
     }
-    if "user_id" not in columns:
-        connection.execute("ALTER TABLE patients ADD COLUMN user_id INTEGER")
-    if "age" not in columns:
-        connection.execute("ALTER TABLE patients ADD COLUMN age INTEGER")
-    if "sex" not in columns:
-        connection.execute("ALTER TABLE patients ADD COLUMN sex TEXT")
-
-
-def _ensure_interaction_rule_active_column(connection: sqlite3.Connection) -> None:
-    columns = {
-        row["name"]
-        for row in connection.execute("PRAGMA table_info(interaction_rules)").fetchall()
-    }
-    if "active" not in columns:
-        connection.execute(
-            "ALTER TABLE interaction_rules ADD COLUMN active INTEGER NOT NULL DEFAULT 0"
-        )
-
-
-def _ensure_dosage_rule_review_date_column(connection: sqlite3.Connection) -> None:
-    columns = {
-        row["name"]
-        for row in connection.execute("PRAGMA table_info(dosage_rules)").fetchall()
-    }
-    if "review_date" not in columns:
-        connection.execute("ALTER TABLE dosage_rules ADD COLUMN review_date TEXT")
-
-
-def _ensure_dataset_source_provenance_columns(connection: sqlite3.Connection) -> None:
-    columns = {
-        row["name"]
-        for row in connection.execute("PRAGMA table_info(dataset_sources)").fetchall()
-    }
-    if "dataset_version" not in columns:
-        connection.execute("ALTER TABLE dataset_sources ADD COLUMN dataset_version TEXT")
-    if "retrieved_at" not in columns:
-        connection.execute("ALTER TABLE dataset_sources ADD COLUMN retrieved_at TEXT")
+    for name, definition in columns.items():
+        if name not in existing:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")

@@ -63,8 +63,9 @@ class InteractionRecord:
 @dataclass(frozen=True)
 class SeedSummary:
     dataset_sources: int
-    ingredients: int
+    processed_drugs: int
     medications: int
     dosage_rules: int
     high_priority_rules: int
     ddi_corpus_rules: int
+    failed_label_lookups: int

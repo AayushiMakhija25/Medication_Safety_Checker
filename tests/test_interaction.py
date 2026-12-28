@@ -1,105 +1,56 @@
 import pytest
 
-from src.models.interaction import NO_MATCH_MESSAGE, SEVERITY_NOT_SUPPLIED
-from src.services.auth_service import AuthService
+from src.models.interaction import NO_MATCH_MESSAGE
+from src.models.safety_alert import SEVERITY_NOT_SUPPLIED
 from src.services.interaction_checker import InteractionChecker
-from src.services.medication_service import MedicationService
-from src.services.patient_service import PatientService
 
-from tests.helpers import FakeRxNorm, identities
+from tests.helpers import (
+    PATIENT_PASSWORD,
+    add_medication,
+    count_rows,
+    insert_interaction_rule,
+    medication_service,
+    register_patient,
+    switch_to_doctor,
+)
 
 
-def _setup(connection):
-    auth = AuthService(connection)
-    patients = PatientService(auth_service=auth)
-    medications = MedicationService(
+@pytest.fixture()
+def medications(auth, patients):
+    return medication_service(
         auth,
         patients,
-        rxnorm=FakeRxNorm(
-            identities(
-                coumadin=("warfarin", "11289"),
-                warfarin=("warfarin", "11289"),
-                aspirin=("aspirin", "1191"),
-                glucophage=("metformin", "6809"),
-                metformin=("metformin", "6809"),
-            )
-        ),
-    )
-    checker = InteractionChecker(auth, patients)
-    patient, _user = patients.register_patient(
-        full_name="Ada Patient",
-        username="ada",
-        password="secret1",
-        date_of_birth="1990-01-01",
-    )
-    auth.authenticate_patient("ada", "secret1")
-    return auth, patients, medications, checker, patient
-
-
-def _add(medications, patient_id, product_name):
-    return medications.add_medication(
-        patient_id=patient_id,
-        product_name=product_name,
-        dose_value="10",
-        dose_unit="mg",
-        frequency="once daily",
-        route="oral",
-        start_date="2026-01-01",
-        prescriber="Dr. Shah",
+        coumadin=("warfarin", "11289"),
+        warfarin=("warfarin", "11289"),
+        aspirin=("aspirin", "1191"),
+        glucophage=("metformin", "6809"),
+        metformin=("metformin", "6809"),
     )
 
 
-def _ingredient_id(connection, name: str) -> int:
-    row = connection.execute(
-        "SELECT ingredient_id FROM ingredients WHERE lower(name) = lower(?)",
-        (name,),
-    ).fetchone()
-    return row["ingredient_id"]
+@pytest.fixture()
+def checker(auth, patients):
+    return InteractionChecker(auth, patients)
 
 
-def _insert_rule(
-    connection,
-    *,
-    ingredient_a: str,
-    ingredient_b: str,
-    active: int = 1,
-    source_record_id: str = "pair-1",
-    severity: str | None = None,
-    description: str = "Increased bleeding risk.",
+@pytest.fixture()
+def add(medications, patient):
+    return lambda product_name: add_medication(
+        medications, patient.patient_id, product_name
+    )
+
+
+def test_uc25_builds_unique_active_ingredient_pairs(
+    auth, medications, checker, patient, add
 ):
-    connection.execute(
-        """
-        INSERT INTO interaction_rules (
-            ingredient_a_id, ingredient_b_id, relation, description,
-            severity_if_sourced, source_name, source_url, source_record_id,
-            version, review_status, active
-        ) VALUES (?, ?, 'EFFECT', ?, ?, 'DDI Corpus', 'https://example.test/ddi',
-                  ?, 'demo-v1', 'activated', ?)
-        """,
-        (
-            _ingredient_id(connection, ingredient_a),
-            _ingredient_id(connection, ingredient_b),
-            description,
-            severity,
-            source_record_id,
-            active,
-        ),
-    )
-    connection.commit()
-
-
-def test_uc25_builds_unique_active_ingredient_pairs(connection):
-    auth, _patients, medications, checker, patient = _setup(connection)
-    _add(medications, patient.patient_id, "Coumadin")
-    _add(medications, patient.patient_id, "Warfarin")
-    _add(medications, patient.patient_id, "Aspirin")
-    discontinued = _add(medications, patient.patient_id, "Metformin")
-    auth.logout()
-    auth.ensure_default_doctor("doc1", "docpass1")
-    auth.authenticate_doctor("doc1", "docpass1")
+    add("Coumadin")
+    add("Warfarin")
+    add("Aspirin")
+    discontinued = add("Metformin")
+    switch_to_doctor(auth)
     medications.discontinue_medication(discontinued.patient_medication_id, "2026-02-01")
     auth.logout()
-    auth.authenticate_patient("ada", "secret1")
+    auth.authenticate_patient("ada", PATIENT_PASSWORD)
 
     pairs = checker.build_active_ingredient_pairs(patient.patient_id)
 
@@ -108,46 +59,37 @@ def test_uc25_builds_unique_active_ingredient_pairs(connection):
     assert names == {"warfarin", "aspirin"}
 
 
-def test_uc26_matches_rule_regardless_of_stored_order(connection):
-    _auth, _patients, medications, checker, patient = _setup(connection)
-    _add(medications, patient.patient_id, "Coumadin")
-    _add(medications, patient.patient_id, "Aspirin")
-    _insert_rule(connection, ingredient_a="aspirin", ingredient_b="warfarin")
+def test_uc26_matches_rule_regardless_of_stored_order(
+    connection, checker, patient, add
+):
+    add("Coumadin")
+    add("Aspirin")
+    insert_interaction_rule(connection, ingredient_a="aspirin", ingredient_b="warfarin")
 
     result = checker.check_interactions(patient.patient_id)
 
     assert len(result.findings) == 1
-    assert result.findings[0].source_record_id == "pair-1"
+    assert result.findings[0].rule.source_record_id == "pair-1"
 
 
-def test_uc27_detects_configured_interaction_from_activated_rule(connection):
-    _auth, _patients, medications, checker, patient = _setup(connection)
-    _add(medications, patient.patient_id, "Coumadin")
-    _add(medications, patient.patient_id, "Aspirin")
-    _insert_rule(
-        connection,
-        ingredient_a="warfarin",
-        ingredient_b="aspirin",
-        severity="high",
-    )
+def test_uc27_detects_configured_interaction_from_activated_rule(
+    connection, checker, patient, add
+):
+    add("Coumadin")
+    add("Aspirin")
+    insert_interaction_rule(connection, severity="high")
 
     result = checker.check_interactions(patient.patient_id)
 
     assert len(result.findings) == 1
-    assert result.findings[0].description == "Increased bleeding risk."
+    assert result.findings[0].reason == "Increased bleeding risk."
     assert result.findings[0].severity_label == "high"
 
 
-def test_inactive_rules_are_ignored(connection):
-    _auth, _patients, medications, checker, patient = _setup(connection)
-    _add(medications, patient.patient_id, "Coumadin")
-    _add(medications, patient.patient_id, "Aspirin")
-    _insert_rule(
-        connection,
-        ingredient_a="warfarin",
-        ingredient_b="aspirin",
-        active=0,
-    )
+def test_inactive_rules_are_ignored(connection, checker, patient, add):
+    add("Coumadin")
+    add("Aspirin")
+    insert_interaction_rule(connection, active=0)
 
     result = checker.check_interactions(patient.patient_id)
 
@@ -155,34 +97,28 @@ def test_inactive_rules_are_ignored(connection):
     assert result.unmatched_pairs[0].message == NO_MATCH_MESSAGE
 
 
-def test_uc28_returns_no_match_without_unsupported_warning(connection):
-    _auth, _patients, medications, checker, patient = _setup(connection)
-    _add(medications, patient.patient_id, "Aspirin")
-    _add(medications, patient.patient_id, "Metformin")
+def test_uc28_returns_no_match_without_unsupported_warning(
+    connection, checker, patient, add
+):
+    add("Aspirin")
+    add("Metformin")
 
     result = checker.check_interactions(patient.patient_id)
-    alert_count = connection.execute(
-        "SELECT COUNT(*) AS total FROM safety_alerts"
-    ).fetchone()["total"]
 
     assert result.findings == []
     assert len(result.unmatched_pairs) == 1
     assert result.unmatched_pairs[0].message == NO_MATCH_MESSAGE
-    assert alert_count == 0
+    assert count_rows(connection, "safety_alerts") == 0
 
 
-def test_uc29_prevents_duplicate_findings_for_the_same_pair(connection):
-    _auth, _patients, medications, checker, patient = _setup(connection)
-    _add(medications, patient.patient_id, "Coumadin")
-    _add(medications, patient.patient_id, "Warfarin")
-    _add(medications, patient.patient_id, "Aspirin")
-    _insert_rule(
-        connection,
-        ingredient_a="warfarin",
-        ingredient_b="aspirin",
-        source_record_id="pair-1",
-    )
-    _insert_rule(
+def test_uc29_prevents_duplicate_findings_for_the_same_pair(
+    connection, checker, patient, add
+):
+    add("Coumadin")
+    add("Warfarin")
+    add("Aspirin")
+    insert_interaction_rule(connection, source_record_id="pair-1")
+    insert_interaction_rule(
         connection,
         ingredient_a="aspirin",
         ingredient_b="warfarin",
@@ -195,11 +131,12 @@ def test_uc29_prevents_duplicate_findings_for_the_same_pair(connection):
     assert result.findings[0].pair.key == result.pairs[0].key
 
 
-def test_uc30_retains_interaction_evidence_and_provenance(connection):
-    _auth, _patients, medications, checker, patient = _setup(connection)
-    _add(medications, patient.patient_id, "Coumadin")
-    _add(medications, patient.patient_id, "Aspirin")
-    _insert_rule(connection, ingredient_a="warfarin", ingredient_b="aspirin")
+def test_uc30_retains_interaction_evidence_and_provenance(
+    connection, checker, patient, add
+):
+    add("Coumadin")
+    add("Aspirin")
+    insert_interaction_rule(connection)
 
     result = checker.check_interactions(patient.patient_id)
     finding = result.findings[0]
@@ -216,22 +153,44 @@ def test_uc30_retains_interaction_evidence_and_provenance(connection):
         (result.analysis_id,),
     ).fetchone()
 
-    assert finding.rule_id >= 1
-    assert finding.source_record_id == "pair-1"
-    assert finding.source_url == "https://example.test/ddi"
-    assert finding.dataset_version == "demo-v1"
+    assert finding.rule.rule_id >= 1
+    assert finding.rule.source_record_id == "pair-1"
+    assert finding.rule.source_url == "https://example.test/ddi"
+    assert finding.rule.version == "demo-v1"
     assert finding.severity_label == SEVERITY_NOT_SUPPLIED
-    assert stored["rule_id"] == str(finding.rule_id)
-    assert stored["source_url"] == finding.source_url
+    assert stored["rule_id"] == str(finding.rule.rule_id)
+    assert stored["source_url"] == finding.rule.source_url
     assert "Coumadin" in stored["message"]
+    assert "Source record: pair-1." in stored["message"]
+    assert "Dataset version: demo-v1." in stored["message"]
     assert history["alert_count"] == 1
     assert history["dataset_version"] == "demo-v1"
 
 
-def test_inactive_or_unmapped_records_do_not_create_guessed_matches(connection):
-    _auth, _patients, medications, checker, patient = _setup(connection)
-    _add(medications, patient.patient_id, "Coumadin")
-    _add(medications, patient.patient_id, "UnknownBrand")
+def test_failed_save_rolls_back_the_check(
+    connection, checker, patient, add, monkeypatch
+):
+    add("Coumadin")
+    add("Aspirin")
+    insert_interaction_rule(connection)
+
+    def fail_audit(action, patient_id):
+        raise RuntimeError("audit failed")
+
+    monkeypatch.setattr(checker.access, "audit", fail_audit)
+
+    with pytest.raises(RuntimeError):
+        checker.check_interactions(patient.patient_id)
+
+    assert count_rows(connection, "analysis_history") == 0
+    assert count_rows(connection, "safety_alerts") == 0
+
+
+def test_inactive_or_unmapped_records_do_not_create_guessed_matches(
+    checker, patient, add
+):
+    add("Coumadin")
+    add("UnknownBrand")
 
     result = checker.check_interactions(patient.patient_id)
 
@@ -240,15 +199,9 @@ def test_inactive_or_unmapped_records_do_not_create_guessed_matches(connection):
     assert result.unmapped_products == ["UnknownBrand"]
 
 
-def test_patient_cannot_screen_another_profile(connection):
-    auth, patients, medications, checker, patient = _setup(connection)
-    _add(medications, patient.patient_id, "Aspirin")
-    other, _user = patients.register_patient(
-        full_name="Other Patient",
-        username="other",
-        password="secret1",
-        date_of_birth="1992-02-02",
-    )
+def test_patient_cannot_screen_another_profile(patients, checker, add):
+    add("Aspirin")
+    other = register_patient(patients, "other")
 
     with pytest.raises(PermissionError):
         checker.check_interactions(other.patient_id)

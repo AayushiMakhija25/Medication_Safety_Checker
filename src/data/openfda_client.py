@@ -24,7 +24,7 @@ class OpenFDAClient:
         self.session = session or requests.Session()
         self.session.headers.update(JSON_ACCEPT_HEADER)
 
-    def lookup_label(self, drug_name: str) -> dict | None:
+    def lookup_label(self, drug_name: str) -> LabelSummary | None:
         query = f'openfda.generic_name:"{drug_name}" OR openfda.brand_name:"{drug_name}"'
         payload = get_optional_json(
             self.session,
@@ -35,23 +35,24 @@ class OpenFDAClient:
         if payload is None:
             return None
         results = payload.get("results") or []
-        return results[0] if results else None
+        return _to_label_summary(results[0]) if results else None
 
-    def extract_dosage_summary(self, label: dict) -> LabelSummary:
-        openfda_fields = label.get("openfda") or {}
-        return LabelSummary(
-            generic_name=_first(openfda_fields.get("generic_name")),
-            brand_name=_first(openfda_fields.get("brand_name")),
-            route=_first(openfda_fields.get("route")),
-            dosage_form=_first(openfda_fields.get("dosage_form")),
-            product_ndc=_first(openfda_fields.get("product_ndc")),
-            warnings=_joined(label.get("warnings")),
-            contraindications=_joined(label.get("contraindications")),
-            drug_interactions=_joined(label.get("drug_interactions")),
-            dosage_text=_joined(label.get("dosage_and_administration")),
-            set_id=label.get("set_id"),
-            source_url=_label_source_url(label.get("set_id")),
-        )
+
+def _to_label_summary(label: dict) -> LabelSummary:
+    openfda_fields = label.get("openfda") or {}
+    return LabelSummary(
+        generic_name=_first(openfda_fields.get("generic_name")),
+        brand_name=_first(openfda_fields.get("brand_name")),
+        route=_first(openfda_fields.get("route")),
+        dosage_form=_first(openfda_fields.get("dosage_form")),
+        product_ndc=_first(openfda_fields.get("product_ndc")),
+        warnings=_joined(label.get("warnings")),
+        contraindications=_joined(label.get("contraindications")),
+        drug_interactions=_joined(label.get("drug_interactions")),
+        dosage_text=_joined(label.get("dosage_and_administration")),
+        set_id=label.get("set_id"),
+        source_url=_label_source_url(label.get("set_id")),
+    )
 
 
 def _first(values) -> str | None:
