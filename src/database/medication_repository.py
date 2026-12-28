@@ -25,9 +25,6 @@ class MedicationRepository:
                    strength, dosage_form, route
             FROM medications
             WHERE lower(product_name) = lower(?)
-            ORDER BY ingredient_id IS NULL,
-                     medication_id IN (SELECT medication_id FROM patient_medications),
-                     medication_id
             """,
             (product_name,),
         ).fetchone()
@@ -91,6 +88,9 @@ class MedicationRepository:
         dosage_form: Optional[str],
         route: Optional[str],
     ) -> Medication:
+        existing = self.find_catalog_by_product_name(product_name)
+        if existing:
+            return existing
         cursor = self.connection.execute(
             """
             INSERT INTO medications (
@@ -192,16 +192,14 @@ class MedicationRepository:
         return [_row_to_patient_medication(row) for row in rows]
 
     def update_patient_medication(self, record: PatientMedication) -> None:
-        self._detach_shared_catalog_entry(record)
         self.connection.execute(
             """
             UPDATE patient_medications
-            SET medication_id = ?, dose_value = ?, dose_unit = ?, frequency = ?,
-                start_date = ?, end_date = ?, prescriber = ?, status = ?
+            SET dose_value = ?, dose_unit = ?, frequency = ?, start_date = ?,
+                end_date = ?, prescriber = ?, status = ?
             WHERE patient_medication_id = ?
             """,
             (
-                record.medication_id,
                 record.dose_value,
                 record.dose_unit,
                 record.frequency,
@@ -230,24 +228,6 @@ class MedicationRepository:
                 record.medication_id,
             ),
         )
-
-    def _detach_shared_catalog_entry(self, record: PatientMedication) -> None:
-        users = self.connection.execute(
-            "SELECT COUNT(*) FROM patient_medications WHERE medication_id = ?",
-            (record.medication_id,),
-        ).fetchone()[0]
-        if users <= 1:
-            return
-        own_entry = self.insert_catalog_medication(
-            product_name=record.product_name,
-            generic_name=record.generic_name,
-            ingredient_id=record.ingredient_id,
-            rxcui=record.rxcui,
-            strength=record.strength,
-            dosage_form=record.dosage_form,
-            route=record.route,
-        )
-        record.medication_id = own_entry.medication_id
 
     def discontinue(self, patient_medication_id: int, end_date: str) -> None:
         self.connection.execute(

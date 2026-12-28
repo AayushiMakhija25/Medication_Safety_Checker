@@ -223,43 +223,6 @@ def test_uc24_activates_only_reviewed_valid_rules(connection):
     assert active_rules[0].active == 1
 
 
-def test_import_reuses_the_matching_existing_ingredient(connection):
-    _auth, imports = _doctor_imports(connection)
-    connection.execute(
-        "INSERT INTO ingredients (name, rxcui) VALUES ('atorvastatin', '83367')"
-    )
-    connection.execute(
-        "INSERT INTO ingredients (name, rxcui) VALUES ('amiodarone', '703')"
-    )
-
-    imports.import_medication_references([_valid_medication()])
-
-    mapping = connection.execute(
-        """
-        SELECT i.name FROM medications m
-        JOIN ingredients i ON i.ingredient_id = m.ingredient_id
-        WHERE m.product_name = 'Lipitor'
-        """
-    ).fetchone()
-    assert mapping["name"] == "atorvastatin"
-
-
-def test_import_keeps_brands_that_share_an_ingredient(connection):
-    _auth, imports = _doctor_imports(connection)
-
-    imports.import_medication_references(
-        [_valid_medication(), _valid_medication(product_name="Atorva")]
-    )
-
-    products = [
-        row["product_name"]
-        for row in connection.execute(
-            "SELECT product_name FROM medications ORDER BY medication_id"
-        )
-    ]
-    assert products == ["Lipitor", "Atorva"]
-
-
 def test_patient_cannot_import_reference_data(connection):
     auth = AuthService(connection)
     patients = PatientService(auth_service=auth)

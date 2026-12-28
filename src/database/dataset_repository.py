@@ -62,22 +62,21 @@ class DatasetRepository:
         return row["ingredient_id"] if row else None
 
     def insert_ingredient(self, name: str, rxcui: Optional[str]) -> int:
-        existing_id = self.find_ingredient_id_by_name(name)
-        rxcui_owner = self.find_ingredient_id_by_rxcui(rxcui) if rxcui else None
-        if existing_id is not None:
-            if rxcui and rxcui_owner is None:
-                self.connection.execute(
-                    "UPDATE ingredients SET rxcui = ? WHERE ingredient_id = ? AND rxcui IS NULL",
-                    (rxcui, existing_id),
-                )
-            return existing_id
-        if rxcui_owner is not None:
-            return rxcui_owner
         cursor = self.connection.execute(
-            "INSERT INTO ingredients (name, rxcui) VALUES (?, ?)",
+            """
+            INSERT INTO ingredients (name, rxcui)
+            VALUES (?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                rxcui=COALESCE(excluded.rxcui, ingredients.rxcui)
+            """,
             (name, rxcui),
         )
-        return cursor.lastrowid
+        if cursor.lastrowid:
+            return cursor.lastrowid
+        found = self.find_ingredient_id_by_name(name)
+        if found is None:
+            raise RuntimeError(f"Unable to store ingredient '{name}'.")
+        return found
 
     def upsert_medication(
         self,
@@ -87,7 +86,7 @@ class DatasetRepository:
         ingredient_id: Optional[int],
         rxcui: Optional[str],
     ) -> None:
-        existing_id = self._find_medication_id(product_name)
+        existing_id = self._find_medication_id(product_name, rxcui)
         if existing_id is None:
             self.connection.execute(
                 """
@@ -119,7 +118,6 @@ class DatasetRepository:
             SET dosage_form = COALESCE(dosage_form, ?),
                 route = COALESCE(route, ?)
             WHERE ingredient_id = ?
-              AND medication_id NOT IN (SELECT medication_id FROM patient_medications)
             """,
             (summary.dosage_form, summary.route, ingredient_id),
         )
@@ -202,15 +200,16 @@ class DatasetRepository:
         )
         return True
 
-    def _find_medication_id(self, product_name: str) -> Optional[int]:
+    def _find_medication_id(
+        self, product_name: str, rxcui: Optional[str]
+    ) -> Optional[int]:
         row = self.connection.execute(
             """
             SELECT medication_id FROM medications
             WHERE lower(product_name) = lower(?)
-              AND medication_id NOT IN (SELECT medication_id FROM patient_medications)
-            ORDER BY medication_id
+               OR (rxcui IS NOT NULL AND rxcui = ?)
             """,
-            (product_name,),
+            (product_name, rxcui),
         ).fetchone()
         return row["medication_id"] if row else None
 
