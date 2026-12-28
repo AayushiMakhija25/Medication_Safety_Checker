@@ -1,5 +1,6 @@
 import pytest
 
+from src.database.dataset_repository import DatasetRepository
 from src.exceptions import ValidationError
 from src.models.medication import Medication
 from src.services.auth_service import AuthService
@@ -136,3 +137,55 @@ def test_uc17_maps_brand_to_ingredient(connection):
 
     assert record.ingredient_name == "atorvastatin"
     assert record.rxcui == "83367"
+
+
+def test_editing_one_medication_leaves_same_named_records_unchanged(connection):
+    _auth, _patients, medications, patient = _services(connection)
+    first = _add(medications, patient.patient_id)
+    second = _add(medications, patient.patient_id)
+
+    medications.update_medication(
+        second.patient_medication_id, product_name="metformin", strength="500 mg"
+    )
+
+    unchanged = medications.list_active_medications(patient.patient_id)[0]
+    assert unchanged.patient_medication_id == first.patient_medication_id
+    assert unchanged.product_name == "Lipitor"
+    assert unchanged.ingredient_name == "atorvastatin"
+    assert unchanged.strength is None
+
+
+def test_editing_a_previously_shared_medication_record(connection):
+    _auth, _patients, medications, patient = _services(connection)
+    first = _add(medications, patient.patient_id)
+    second = _add(medications, patient.patient_id)
+    connection.execute(
+        "UPDATE patient_medications SET medication_id = ? WHERE patient_medication_id = ?",
+        (first.medication_id, second.patient_medication_id),
+    )
+
+    updated = medications.update_medication(
+        second.patient_medication_id, product_name="metformin"
+    )
+
+    unchanged = medications.list_active_medications(patient.patient_id)[0]
+    assert updated.product_name == "metformin"
+    assert unchanged.product_name == "Lipitor"
+
+
+def test_reference_import_does_not_change_patient_medications(connection):
+    _auth, _patients, medications, patient = _services(connection)
+    record = _add(medications, patient.patient_id)
+    catalog = DatasetRepository(connection)
+    other_ingredient = catalog.insert_ingredient("metformin", "6809")
+
+    catalog.upsert_medication(
+        product_name="Lipitor",
+        generic_name="metformin",
+        ingredient_id=other_ingredient,
+        rxcui="6809",
+    )
+
+    unchanged = medications.list_active_medications(patient.patient_id)[0]
+    assert unchanged.patient_medication_id == record.patient_medication_id
+    assert unchanged.ingredient_name == "atorvastatin"
